@@ -1,0 +1,2775 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RailSim — Groq AI-Powered Simulation</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Syne:wght@400;600;800&display=swap" rel="stylesheet">
+
+<!-- Firebase SDKs -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import { getDatabase, ref, push, set, serverTimestamp, get, query, orderByChild, limitToLast, child }
+    from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyBp5Si_xFYEzRY8H3qwDelE-tHYrZQ2w9I",
+    authDomain: "train-23.firebaseapp.com",
+    databaseURL: "https://train-23-default-rtdb.firebaseio.com",
+    projectId: "train-23",
+    storageBucket: "train-23.firebasestorage.app",
+    messagingSenderId: "968008833891",
+    appId: "1:968008833891:web:080422d5c6abe0154b5156",
+    measurementId: "G-LE64RV3F7D"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db  = getDatabase(app);
+
+  // ── Expose helpers to window so non-module JS can call them ──
+  window._fbDb = db;
+  window._fbRef = ref;
+  window._fbPush = push;
+  window._fbSet = set;
+  window._fbServerTimestamp = serverTimestamp;
+  window._fbGet = get;
+  window._fbQuery = query;
+  window._fbOrderByChild = orderByChild;
+  window._fbLimitToLast = limitToLast;
+
+  // Fetch all past sessions, newest first (limit 50)
+  window.fbFetchPastSessions = async function(limit = 50) {
+    try {
+      const sessionsRef = ref(db, 'sessions');
+      const q = query(sessionsRef, orderByChild('startedAt'), limitToLast(limit));
+      const snap = await get(q);
+      if (!snap.exists()) return [];
+      const all = [];
+      snap.forEach(child => {
+        const v = child.val();
+        all.push({ id: child.key, ...v });
+      });
+      // Sort newest first
+      all.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+      return all;
+    } catch (e) {
+      console.error('[Firebase] fetchPastSessions error:', e);
+      return [];
+    }
+  };
+
+  // Fetch one full session by id
+  window.fbFetchSession = async function(id) {
+    try {
+      const snap = await get(ref(db, `sessions/${id}`));
+      if (!snap.exists()) return null;
+      return snap.val();
+    } catch (e) {
+      console.error('[Firebase] fetchSession error:', e);
+      return null;
+    }
+  };
+
+  // Session key created once per page load
+  window._simSessionKey = null;
+
+  window.fbStartSession = function(mode, trainCount, segCount) {
+    const sessRef = window._fbPush(window._fbRef(window._fbDb, 'sessions'));
+    window._simSessionKey = sessRef.key;
+    window._fbSet(sessRef, {
+      mode, trainCount, segCount,
+      startedAt: window._fbServerTimestamp(),
+      logs: {},
+      graphData: {},
+      railAssignments: {}
+    });
+    console.log('[Firebase] Session started:', window._simSessionKey);
+  };
+
+  window.fbLog = function(time, msg, type, rail) {
+    if (!window._simSessionKey) return;
+    const logRef = window._fbPush(
+      window._fbRef(window._fbDb, `sessions/${window._simSessionKey}/logs`)
+    );
+    window._fbSet(logRef, { time, msg, type, rail: rail ?? null });
+  };
+
+  window.fbSaveGraphPoint = function(runType, label, delay, extra) {
+    if (!window._simSessionKey) return;
+    const path = `sessions/${window._simSessionKey}/graphData/${runType}`;
+    const gRef = window._fbPush(window._fbRef(window._fbDb, path));
+    window._fbSet(gRef, { label, delay, extra: extra ?? null, ts: Date.now() });
+  };
+
+  window.fbSaveRailAssignment = function(trainName, railNum, reason) {
+    if (!window._simSessionKey) return;
+    const rRef = window._fbRef(
+      window._fbDb,
+      `sessions/${window._simSessionKey}/railAssignments/${trainName}`
+    );
+    window._fbSet(rRef, { rail: railNum, reason, assignedAt: Date.now() });
+  };
+
+  window.fbFinishSession = function(report) {
+    if (!window._simSessionKey) return;
+    const doneRef = window._fbRef(
+      window._fbDb, `sessions/${window._simSessionKey}/summary`
+    );
+    window._fbSet(doneRef, { ...report, finishedAt: window._fbServerTimestamp() });
+    console.log('[Firebase] Session saved:', window._simSessionKey);
+  };
+</script>
+
+<style>
+  :root {
+    --bg: #0a0b0f;
+    --surface: #111318;
+    --surface2: #181b22;
+    --border: #252830;
+    --accent: #e8ff47;
+    --accent2: #47c8ff;
+    --accent3: #c847ff;
+    --danger: #ff4757;
+    --warn: #ffaa00;
+    --success: #00e676;
+    --text: #e8eaf0;
+    --muted: #5a5f72;
+    --gemini: #4285f4;
+    --gemini-glow: rgba(66,133,244,0.3);
+    --mono: 'Space Mono', monospace;
+    --sans: 'Syne', sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(232,255,71,0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(232,255,71,0.03) 1px, transparent 1px);
+    background-size: 40px 40px;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .wrap { position: relative; z-index: 1; max-width: 1400px; margin: 0 auto; padding: 0 24px; }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding: 20px 0;
+  }
+  .header-inner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .logo {
+    font-family: var(--sans);
+    font-weight: 800;
+    font-size: 1.4rem;
+    letter-spacing: -0.03em;
+  }
+  .logo span { color: var(--accent); }
+  .logo-sub {
+    font-family: var(--mono);
+    font-size: 0.6rem;
+    color: var(--muted);
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    margin-top: 2px;
+  }
+  .badge {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    padding: 3px 10px;
+    border-radius: 2px;
+    letter-spacing: 0.1em;
+  }
+  .badge-ml { background: rgba(232,255,71,0.1); color: var(--accent); border: 1px solid rgba(232,255,71,0.3); }
+  .badge-dual { background: rgba(200,71,255,0.1); color: var(--accent3); border: 1px solid rgba(200,71,255,0.3); }
+  .badge-gemini { background: rgba(66,133,244,0.15); color: var(--gemini); border: 1px solid rgba(66,133,244,0.4); }
+  .badge-firebase { background: rgba(255,170,0,0.12); color: var(--warn); border: 1px solid rgba(255,170,0,0.35); }
+
+  .main-grid {
+    display: grid;
+    grid-template-columns: 360px 1fr;
+    gap: 24px;
+    padding: 24px 0;
+    align-items: start;
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .panel.gemini-panel {
+    border-color: rgba(66,133,244,0.3);
+    box-shadow: 0 0 20px rgba(66,133,244,0.05);
+  }
+  .panel.firebase-panel {
+    border-color: rgba(255,170,0,0.25);
+    box-shadow: 0 0 16px rgba(255,170,0,0.04);
+  }
+  .panel-header {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.75rem;
+    font-family: var(--mono);
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+  .panel-header .dot {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
+    animation: pulse 2s infinite;
+  }
+  .panel-header .dot.gemini-dot {
+    background: var(--gemini);
+    box-shadow: 0 0 8px var(--gemini);
+  }
+  .panel-header .dot.firebase-dot {
+    background: var(--warn);
+    box-shadow: 0 0 8px var(--warn);
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+  .panel-body { padding: 20px; }
+
+  .section-label {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    letter-spacing: 0.15em;
+    color: var(--muted);
+    text-transform: uppercase;
+    margin-bottom: 10px;
+    margin-top: 20px;
+  }
+  .section-label:first-child { margin-top: 0; }
+
+  .field { margin-bottom: 14px; }
+  .field label {
+    display: block;
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    color: var(--muted);
+    margin-bottom: 6px;
+    letter-spacing: 0.05em;
+  }
+  .field input, .field select {
+    width: 100%;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 9px 12px;
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    border-radius: 3px;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  .field input:focus, .field select:focus { border-color: var(--accent); }
+  .field select option { background: var(--surface2); }
+
+  .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .field-row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+
+  .trains-list { display: flex; flex-direction: column; gap: 10px; }
+  .train-card {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    position: relative;
+    overflow: hidden;
+    transition: border-color 0.2s;
+  }
+  .train-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
+  .train-card.LOCAL::before  { background: var(--accent2); }
+  .train-card.EXPRESS::before { background: var(--accent); }
+  .train-card.GOODS::before  { background: var(--warn); }
+  .train-card:hover { border-color: var(--muted); }
+
+  .train-info { flex: 1; }
+  .train-name { font-weight: 700; font-size: 0.85rem; letter-spacing: 0.02em; margin-bottom: 3px; }
+  .train-meta { font-family: var(--mono); font-size: 0.65rem; color: var(--muted); }
+  .train-badges { display: flex; gap: 5px; align-items: center; flex-shrink: 0; }
+  .train-type-badge { font-family: var(--mono); font-size: 0.6rem; padding: 2px 8px; border-radius: 2px; letter-spacing: 0.1em; }
+  .LOCAL .train-type-badge  { background: rgba(71,200,255,0.1); color: var(--accent2); border: 1px solid rgba(71,200,255,0.3); }
+  .EXPRESS .train-type-badge{ background: rgba(232,255,71,0.1); color: var(--accent); border: 1px solid rgba(232,255,71,0.3); }
+  .GOODS .train-type-badge  { background: rgba(255,170,0,0.1); color: var(--warn); border: 1px solid rgba(255,170,0,0.3); }
+  .rail-badge { font-family: var(--mono); font-size: 0.6rem; padding: 2px 7px; border-radius: 2px; letter-spacing: 0.08em; }
+  .rail-badge.r1 { background: rgba(71,200,255,0.08); color: var(--accent2); border: 1px solid rgba(71,200,255,0.25); }
+  .rail-badge.r2 { background: rgba(200,71,255,0.08); color: var(--accent3); border: 1px solid rgba(200,71,255,0.25); }
+  .rail-badge.pending { background: rgba(90,95,114,0.15); color: var(--muted); border: 1px solid rgba(90,95,114,0.3); }
+
+  .btn-remove {
+    background: none; border: 1px solid transparent; color: var(--muted);
+    width: 26px; height: 26px; border-radius: 3px; cursor: pointer; font-size: 1rem;
+    display: flex; align-items: center; justify-content: center; margin-left: 8px; transition: all 0.15s;
+  }
+  .btn-remove:hover { border-color: var(--danger); color: var(--danger); background: rgba(255,71,87,0.08); }
+
+  .route-inputs { display: flex; flex-direction: column; gap: 8px; }
+  .segment-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr 70px 80px 28px;
+    gap: 8px; align-items: end;
+  }
+  .route-header-row {
+    display: grid; grid-template-columns: 1fr 1fr 70px 80px 28px;
+    gap: 8px; margin-bottom: 4px;
+  }
+  .route-header-row span { font-family: var(--mono); font-size: 0.6rem; color: var(--muted); letter-spacing: 0.1em; text-transform: uppercase; }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    gap: 8px; padding: 10px 18px; border-radius: 3px; font-family: var(--mono);
+    font-size: 0.75rem; letter-spacing: 0.08em; cursor: pointer; border: none;
+    transition: all 0.15s; text-transform: uppercase;
+  }
+  .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--muted); }
+  .btn-ghost:hover { border-color: var(--text); color: var(--text); }
+  .btn-accent { background: var(--accent); color: #0a0b0f; font-weight: 700; }
+  .btn-accent:hover { background: #f5ff80; box-shadow: 0 0 20px rgba(232,255,71,0.3); }
+  .btn-accent:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-gemini { background: var(--gemini); color: #fff; font-weight: 700; }
+  .btn-gemini:hover { background: #5a95f5; box-shadow: 0 0 20px var(--gemini-glow); }
+  .btn-gemini:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-sm { padding: 6px 12px; font-size: 0.65rem; }
+  .btn-full { width: 100%; }
+
+  /* DUAL-TRACK VISUAL */
+  .dual-track-visual {
+    position: relative; margin: 16px 0;
+    display: flex; flex-direction: column; gap: 12px;
+    background: var(--surface2); border: 1px solid var(--border);
+    border-radius: 4px; padding: 16px 12px;
+  }
+  .rail-row { display: flex; align-items: center; gap: 10px; }
+  .rail-label-tag {
+    font-family: var(--mono); font-size: 0.58rem; letter-spacing: 0.1em;
+    padding: 3px 7px; border-radius: 2px; white-space: nowrap; flex-shrink: 0; width: 52px; text-align: center;
+  }
+  .rail-label-tag.r1 { background: rgba(71,200,255,0.1); color: var(--accent2); border: 1px solid rgba(71,200,255,0.3); }
+  .rail-label-tag.r2 { background: rgba(200,71,255,0.1); color: var(--accent3); border: 1px solid rgba(200,71,255,0.3); }
+  .rail-track-wrap { flex: 1; position: relative; height: 36px; }
+  .track-line { position: absolute; top: 50%; left: 0; right: 0; height: 3px; border-radius: 1px; transform: translateY(-50%); }
+  .track-line.r1 { background: rgba(71,200,255,0.2); }
+  .track-line.r2 { background: rgba(200,71,255,0.2); }
+  .track-line.r1::after {
+    content: ''; position: absolute; top: -4px; bottom: -4px; left: 0;
+    width: var(--progress1, 0%); background: var(--accent2); box-shadow: 0 0 12px var(--accent2);
+    border-radius: 1px; transition: width 0.3s ease;
+  }
+  .track-line.r2::after {
+    content: ''; position: absolute; top: -4px; bottom: -4px; left: 0;
+    width: var(--progress2, 0%); background: var(--accent3); box-shadow: 0 0 12px var(--accent3);
+    border-radius: 1px; transition: width 0.3s ease;
+  }
+  .station-dots {
+    position: absolute; top: 50%; left: 0; right: 0; transform: translateY(-50%);
+    display: flex; justify-content: space-between; padding: 0 2px;
+  }
+  .station-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--surface2); border: 2px solid var(--border); position: relative; flex-shrink: 0; }
+  .station-dot.r1-dot { border-color: rgba(71,200,255,0.4); }
+  .station-dot.r1-dot.active { border-color: var(--accent2); box-shadow: 0 0 8px var(--accent2); }
+  .station-dot.r2-dot { border-color: rgba(200,71,255,0.4); }
+  .station-dot.r2-dot.active { border-color: var(--accent3); box-shadow: 0 0 8px var(--accent3); }
+  .station-dot .s-label {
+    position: absolute; font-family: var(--mono); font-size: 0.5rem; color: var(--muted);
+    white-space: nowrap; max-width: 55px; overflow: hidden; text-overflow: ellipsis; left: 50%; transform: translateX(-50%);
+  }
+  .r1-row .station-dot .s-label { top: 13px; }
+  .r2-row .station-dot .s-label { bottom: 13px; top: auto; }
+  .train-dots-wrap { position: absolute; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; }
+  .train-dot {
+    position: absolute; top: 50%; transform: translateY(-50%); width: 14px; height: 8px;
+    border-radius: 2px; display: flex; align-items: center; justify-content: center;
+    font-family: var(--mono); font-size: 0.4rem; font-weight: 700; letter-spacing: 0;
+    overflow: hidden; transition: left 0.5s ease; z-index: 2;
+  }
+  .train-dot.LOCAL  { background: var(--accent2); color: #0a0b0f; box-shadow: 0 0 8px rgba(71,200,255,0.5); }
+  .train-dot.EXPRESS{ background: var(--accent);  color: #0a0b0f; box-shadow: 0 0 8px rgba(232,255,71,0.5); }
+  .train-dot.GOODS  { background: var(--warn);    color: #0a0b0f; box-shadow: 0 0 8px rgba(255,170,0,0.5); }
+
+  .sim-output-area { display: flex; flex-direction: column; gap: 16px; }
+  .stats-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .stat-box { background: var(--surface2); border: 1px solid var(--border); border-radius: 3px; padding: 14px 16px; }
+  .stat-label { font-family: var(--mono); font-size: 0.6rem; color: var(--muted); letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 6px; }
+  .stat-value { font-family: var(--mono); font-size: 1.4rem; font-weight: 700; color: var(--accent); }
+  .stat-value.r1c { color: var(--accent2); }
+  .stat-value.r2c { color: var(--accent3); }
+  .stat-value.warn { color: var(--warn); }
+  .stat-value.danger { color: var(--danger); }
+
+  .status-table { width: 100%; border-collapse: collapse; }
+  .status-table th { font-family: var(--mono); font-size: 0.6rem; color: var(--muted); letter-spacing: 0.1em; text-transform: uppercase; text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  .status-table td { font-family: var(--mono); font-size: 0.72rem; padding: 10px 12px; border-bottom: 1px solid rgba(37,40,48,0.5); }
+  .status-table tr:last-child td { border-bottom: none; }
+  .status-pill { display: inline-block; padding: 2px 8px; border-radius: 2px; font-size: 0.6rem; letter-spacing: 0.08em; }
+  .pill-moving  { background: rgba(0,230,118,0.1);  color: var(--success); border: 1px solid rgba(0,230,118,0.3); }
+  .pill-waiting { background: rgba(255,170,0,0.1);  color: var(--warn);    border: 1px solid rgba(255,170,0,0.3); }
+  .pill-done    { background: rgba(71,200,255,0.1); color: var(--accent2); border: 1px solid rgba(71,200,255,0.3); }
+  .pill-pending { background: rgba(90,95,114,0.2);  color: var(--muted);   border: 1px solid rgba(90,95,114,0.3); }
+  .rail-cell-1  { color: var(--accent2); font-weight: 700; }
+  .rail-cell-2  { color: var(--accent3); font-weight: 700; }
+
+  .log-container {
+    background: var(--surface2); border: 1px solid var(--border); border-radius: 3px;
+    height: 220px; overflow-y: auto; padding: 14px; font-family: var(--mono); font-size: 0.7rem; line-height: 1.8;
+  }
+  .log-container::-webkit-scrollbar { width: 4px; }
+  .log-container::-webkit-scrollbar-track { background: transparent; }
+  .log-container::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+  .log-line { display: flex; gap: 10px; animation: flashIn 0.2s ease; }
+  .log-time { color: var(--muted); min-width: 40px; }
+  .log-msg { flex: 1; }
+  .log-msg.info       { color: var(--text); }
+  .log-msg.move.r1    { color: var(--accent2); }
+  .log-msg.move.r2    { color: var(--accent3); }
+  .log-msg.delay      { color: var(--warn); }
+  .log-msg.arrive     { color: var(--success); }
+  .log-msg.congestion { color: var(--danger); }
+  .log-msg.system     { color: var(--muted); font-style: italic; }
+  .log-msg.gemini-msg { color: var(--gemini); }
+  .log-msg.rail-assign{ color: var(--accent); }
+
+  /* GEMINI PANELS */
+  .gemini-comm-box {
+    background: var(--surface2); border: 1px solid rgba(66,133,244,0.25); border-radius: 3px;
+    height: 200px; overflow-y: auto; padding: 14px; font-family: var(--mono); font-size: 0.7rem; line-height: 1.7;
+  }
+  .gemini-comm-box::-webkit-scrollbar { width: 4px; }
+  .gemini-comm-box::-webkit-scrollbar-track { background: transparent; }
+  .gemini-comm-box::-webkit-scrollbar-thumb { background: rgba(66,133,244,0.3); border-radius: 2px; }
+
+  .comm-entry { margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid rgba(66,133,244,0.1); animation: flashIn 0.3s ease; }
+  .comm-entry:last-child { border-bottom: none; margin-bottom: 0; }
+  .comm-sender { font-size: 0.6rem; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 3px; }
+  .comm-sender.html { color: var(--accent); }
+  .comm-sender.gemini { color: var(--gemini); }
+  .comm-text { color: var(--text); line-height: 1.6; }
+
+  .gemini-instructions-box {
+    background: var(--surface2); border: 1px solid rgba(66,133,244,0.25); border-radius: 3px;
+    height: 200px; overflow-y: auto; padding: 14px; font-family: var(--mono); font-size: 0.7rem; line-height: 1.8;
+  }
+  .gemini-instructions-box::-webkit-scrollbar { width: 4px; }
+  .gemini-instructions-box::-webkit-scrollbar-track { background: transparent; }
+  .gemini-instructions-box::-webkit-scrollbar-thumb { background: rgba(66,133,244,0.3); border-radius: 2px; }
+  .instr-entry { display: flex; gap: 10px; align-items: flex-start; animation: flashIn 0.3s ease; margin-bottom: 6px; }
+  .instr-time { color: rgba(66,133,244,0.6); min-width: 40px; }
+  .instr-text { color: var(--gemini); flex: 1; }
+  .instr-text .instr-badge {
+    display: inline-block; font-size: 0.55rem; padding: 1px 6px; border-radius: 2px; margin-right: 6px;
+    background: rgba(66,133,244,0.15); border: 1px solid rgba(66,133,244,0.3); color: var(--gemini); vertical-align: middle;
+  }
+
+  /* GEMINI STATUS */
+  .gemini-status {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 0.65rem; color: var(--gemini); letter-spacing: 0.1em;
+  }
+  .gemini-status .gblink { width: 6px; height: 6px; border-radius: 50%; background: var(--gemini); animation: pulse 1s infinite; }
+
+  /* Firebase status */
+  .firebase-status {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 0.65rem; color: var(--warn); letter-spacing: 0.1em;
+  }
+  .firebase-status .fblink { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); animation: pulse 1.4s infinite; }
+
+  /* LINE GRAPH */
+  .graph-container {
+    background: var(--surface2); border: 1px solid var(--border); border-radius: 3px; padding: 20px; position: relative;
+  }
+  .graph-canvas-wrap { position: relative; width: 100%; height: 260px; }
+  canvas#comparisonChart { width: 100% !important; height: 260px !important; }
+  .graph-legend { display: flex; gap: 20px; margin-top: 12px; }
+  .graph-legend-item { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 0.62rem; color: var(--muted); }
+  .graph-legend-line { width: 22px; height: 2px; border-radius: 1px; }
+
+  /* PROGRESS BAR */
+  .progress-bar-wrap { background: var(--surface2); border: 1px solid var(--border); border-radius: 3px; padding: 14px 16px; }
+  .progress-bar-label { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 0.65rem; color: var(--muted); margin-bottom: 8px; }
+  .progress-bar-track { height: 6px; background: var(--border); border-radius: 1px; overflow: hidden; }
+  .progress-bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent2), var(--accent3)); box-shadow: 0 0 10px rgba(232,255,71,0.5); border-radius: 1px; transition: width 0.4s ease; width: 0%; }
+
+  .speed-control { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+  .speed-label { font-family: var(--mono); font-size: 0.65rem; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+  .speed-btns { display: flex; gap: 4px; }
+  .speed-btn { background: var(--surface2); border: 1px solid var(--border); color: var(--muted); padding: 4px 10px; font-family: var(--mono); font-size: 0.65rem; cursor: pointer; border-radius: 2px; transition: all 0.15s; }
+  .speed-btn:hover, .speed-btn.active { border-color: var(--accent); color: var(--accent); }
+  .action-row { display: flex; gap: 10px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
+
+  .report-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+  .report-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 3px; padding: 14px; position: relative; overflow: hidden; }
+
+  /* API KEY MANAGER */
+  .api-key-slot {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    gap: 6px;
+    align-items: center;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 8px 10px;
+    transition: border-color 0.2s;
+  }
+  .api-key-slot.active-slot {
+    border-color: rgba(66,133,244,0.5);
+    background: rgba(66,133,244,0.05);
+  }
+  .api-key-slot.exhausted-slot {
+    border-color: rgba(255,71,87,0.35);
+    background: rgba(255,71,87,0.04);
+    opacity: 0.7;
+  }
+  .key-num {
+    font-family: var(--mono);
+    font-size: 0.6rem;
+    color: var(--muted);
+    min-width: 38px;
+    letter-spacing: 0.05em;
+  }
+  .key-num.active-num { color: var(--gemini); }
+  .key-input {
+    background: transparent !important;
+    border: none !important;
+    color: var(--text) !important;
+    font-family: var(--mono) !important;
+    font-size: 0.68rem !important;
+    padding: 0 !important;
+    outline: none !important;
+    width: 100% !important;
+    letter-spacing: 0.02em;
+  }
+  .key-input::placeholder { color: var(--muted); font-size: 0.62rem; }
+  .key-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    background: var(--border); border: 1px solid var(--muted);
+  }
+  .key-dot.dot-active   { background: var(--gemini); border-color: var(--gemini); box-shadow: 0 0 6px var(--gemini); }
+  .key-dot.dot-ok       { background: var(--success); border-color: var(--success); }
+  .key-dot.dot-error    { background: var(--danger); border-color: var(--danger); }
+  .key-dot.dot-exhaust  { background: var(--warn); border-color: var(--warn); }
+  .key-actions { display: flex; gap: 4px; flex-shrink: 0; }
+  .key-btn {
+    background: none; border: 1px solid var(--border); color: var(--muted);
+    font-family: var(--mono); font-size: 0.58rem; padding: 3px 7px;
+    border-radius: 2px; cursor: pointer; letter-spacing: 0.05em; transition: all 0.15s;
+    white-space: nowrap;
+  }
+  .key-btn:hover { border-color: var(--gemini); color: var(--gemini); }
+  .key-btn.use-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .key-btn.del-btn:hover { border-color: var(--danger); color: var(--danger); }
+  .key-btn.active-use { background: rgba(66,133,244,0.15); border-color: var(--gemini); color: var(--gemini); }
+  .report-card::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 2px; }
+  .report-card.on-time::after { background: var(--success); }
+  .report-card.delayed::after { background: var(--warn); }
+  .report-card.severe::after  { background: var(--danger); }
+  .report-row { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 0.65rem; color: var(--muted); margin-bottom: 4px; }
+  .report-row span:last-child { color: var(--text); }
+  .report-delay-big { font-family: var(--mono); font-size: 1.6rem; font-weight: 700; margin-top: 8px; }
+  .on-time .report-delay-big { color: var(--success); }
+  .delayed .report-delay-big { color: var(--warn); }
+  .severe  .report-delay-big { color: var(--danger); }
+
+  .empty-state { text-align: center; padding: 30px; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
+  .divider { height: 1px; background: var(--border); margin: 16px 0; }
+
+  .rail-legend { display: flex; gap: 12px; margin-bottom: 4px; align-items: center; }
+  .legend-item { display: flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 0.58rem; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+  .legend-dot { width: 8px; height: 8px; border-radius: 50%; }
+  .legend-dot.r1 { background: var(--accent2); box-shadow: 0 0 6px var(--accent2); }
+  .legend-dot.r2 { background: var(--accent3); box-shadow: 0 0 6px var(--accent3); }
+
+  .running-indicator { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 0.65rem; color: var(--success); letter-spacing: 0.1em; }
+  .running-indicator .blink { width: 6px; height: 6px; border-radius: 50%; background: var(--success); animation: pulse 0.8s infinite; }
+
+  /* MODE TOGGLE */
+  .mode-toggle { display: flex; gap: 0; margin-bottom: 16px; border: 1px solid var(--border); border-radius: 3px; overflow: hidden; }
+  .mode-btn { flex: 1; padding: 10px; font-family: var(--mono); font-size: 0.65rem; letter-spacing: 0.08em; text-transform: uppercase; cursor: pointer; border: none; background: var(--surface2); color: var(--muted); transition: all 0.2s; }
+  .mode-btn.active-algo { background: rgba(255,170,0,0.15); color: var(--warn); }
+  .mode-btn.active-gemini { background: rgba(66,133,244,0.15); color: var(--gemini); }
+
+  /* GEMINI THINKING */
+  .gemini-thinking {
+    display: none; align-items: center; gap: 8px; padding: 10px 14px;
+    background: rgba(66,133,244,0.08); border: 1px solid rgba(66,133,244,0.2);
+    border-radius: 3px; font-family: var(--mono); font-size: 0.65rem; color: var(--gemini); margin-bottom: 10px;
+  }
+  .gemini-thinking.visible { display: flex; }
+  .think-dots span { display: inline-block; animation: bounce 1s infinite; }
+  .think-dots span:nth-child(2) { animation-delay: 0.15s; }
+  .think-dots span:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes bounce { 0%,80%,100%{transform:translateY(0)} 40%{transform:translateY(-4px)} }
+
+  /* Rail assignment notice */
+  .rail-assign-notice {
+    background: rgba(232,255,71,0.06); border: 1px solid rgba(232,255,71,0.2);
+    border-radius: 3px; padding: 10px 14px; font-family: var(--mono); font-size: 0.65rem;
+    color: var(--accent); margin-bottom: 10px; line-height: 1.6;
+  }
+  .rail-assign-notice strong { color: var(--text); }
+
+  /* Firebase log panel */
+  .fb-log-box {
+    background: var(--surface2); border: 1px solid rgba(255,170,0,0.2); border-radius: 3px;
+    height: 140px; overflow-y: auto; padding: 12px; font-family: var(--mono); font-size: 0.65rem; line-height: 1.8;
+    color: var(--muted);
+  }
+  .fb-log-box::-webkit-scrollbar { width: 4px; }
+  .fb-log-box::-webkit-scrollbar-thumb { background: rgba(255,170,0,0.25); border-radius: 2px; }
+  .fb-entry { color: var(--warn); animation: flashIn 0.2s ease; }
+  .fb-entry span { color: var(--muted); }
+
+  /* ── DUAL GRAPH LAYOUT ─────────────────────────────────────────── */
+  .dual-graph-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  .single-graph-box {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 14px;
+    position: relative;
+    transition: border-color 0.25s, box-shadow 0.25s;
+  }
+  .single-graph-box.ai-box { border-color: rgba(66,133,244,0.3); }
+  .single-graph-box.algo-box { border-color: rgba(255,170,0,0.25); }
+  .single-graph-box.is-running { box-shadow: 0 0 18px rgba(232,255,71,0.18); border-color: var(--accent); }
+  .single-graph-box.is-done { opacity: 1; }
+  .single-graph-box.is-pending { opacity: 0.45; }
+  .graph-box-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+  }
+  .graph-box-header .title-with-dot { display: flex; align-items: center; gap: 8px; }
+  .graph-box-header .gb-dot { width: 7px; height: 7px; border-radius: 50%; }
+  .ai-box .gb-dot { background: var(--gemini); box-shadow: 0 0 6px var(--gemini); }
+  .algo-box .gb-dot { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
+  .ai-box .gb-title { color: var(--gemini); }
+  .algo-box .gb-title { color: var(--warn); }
+  .gb-status-pill {
+    font-family: var(--mono);
+    font-size: 0.55rem;
+    padding: 2px 7px;
+    border-radius: 2px;
+    letter-spacing: 0.08em;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .gb-status-pill.running { color: var(--accent); border-color: rgba(232,255,71,0.4); background: rgba(232,255,71,0.08); }
+  .gb-status-pill.done { color: var(--success); border-color: rgba(0,230,118,0.35); background: rgba(0,230,118,0.06); }
+  .gb-status-pill.pending { color: var(--muted); }
+  .gb-canvas-wrap { position: relative; width: 100%; height: 220px; }
+  .gb-canvas-wrap canvas { width: 100% !important; height: 220px !important; }
+  .gb-stats-row {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 10px;
+    font-family: var(--mono);
+    font-size: 0.6rem;
+    color: var(--muted);
+    letter-spacing: 0.05em;
+  }
+  .gb-stats-row span.val { color: var(--text); font-weight: 700; }
+
+  .run-progress-banner {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background: rgba(232,255,71,0.06);
+    border: 1px solid rgba(232,255,71,0.25);
+    border-radius: 3px;
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--accent);
+    margin-bottom: 12px;
+    letter-spacing: 0.08em;
+  }
+  .run-progress-banner.visible { display: flex; }
+  .run-progress-banner .step-num {
+    background: var(--accent);
+    color: #0a0b0f;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 2px;
+    font-size: 0.6rem;
+  }
+
+  /* ── API KEY MASK TOGGLE ───────────────────────────────────────── */
+  .key-input.masked {
+    -webkit-text-security: disc;
+    text-security: disc;
+    letter-spacing: 0.18em !important;
+  }
+  .key-eye-btn {
+    background: none;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    width: 26px;
+    height: 24px;
+    border-radius: 2px;
+    cursor: pointer;
+    font-size: 0.78rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    transition: all 0.15s;
+  }
+  .key-eye-btn:hover { border-color: var(--gemini); color: var(--gemini); }
+  .key-eye-btn.is-shown { border-color: var(--gemini); color: var(--gemini); background: rgba(66,133,244,0.08); }
+
+  /* ── PAST SESSIONS PANEL / ACCORDION ───────────────────────────── */
+  .past-tab-bar {
+    display: flex;
+    gap: 0;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    overflow: hidden;
+    margin-bottom: 14px;
+  }
+  .past-tab-btn {
+    flex: 1;
+    padding: 9px;
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    cursor: pointer;
+    border: none;
+    background: var(--surface2);
+    color: var(--muted);
+    transition: all 0.2s;
+  }
+  .past-tab-btn.active { background: rgba(255,170,0,0.12); color: var(--warn); }
+  .past-tab-btn:hover:not(.active) { color: var(--text); }
+
+  .past-list { display: flex; flex-direction: column; gap: 6px; max-height: 540px; overflow-y: auto; padding-right: 4px; }
+  .past-list::-webkit-scrollbar { width: 5px; }
+  .past-list::-webkit-scrollbar-thumb { background: rgba(255,170,0,0.3); border-radius: 2px; }
+
+  .past-item {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    overflow: hidden;
+    transition: border-color 0.15s;
+  }
+  .past-item:hover { border-color: rgba(255,170,0,0.35); }
+  .past-item.expanded { border-color: rgba(255,170,0,0.45); }
+
+  .past-item-head {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    gap: 12px;
+    align-items: center;
+    padding: 11px 14px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .past-item-head:hover { background: rgba(255,170,0,0.04); }
+  .past-caret {
+    width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center;
+    color: var(--warn); font-family: var(--mono); transition: transform 0.2s; flex-shrink: 0;
+  }
+  .past-item.expanded .past-caret { transform: rotate(90deg); }
+  .past-date {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--text);
+    letter-spacing: 0.04em;
+  }
+  .past-time {
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    color: var(--muted);
+    margin-left: 10px;
+  }
+  .past-mode-pill {
+    font-family: var(--mono);
+    font-size: 0.55rem;
+    padding: 2px 7px;
+    border-radius: 2px;
+    letter-spacing: 0.08em;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+  .past-mode-pill.compare { background: rgba(200,71,255,0.1); color: var(--accent3); border-color: rgba(200,71,255,0.3); }
+  .past-mode-pill.gemini  { background: rgba(66,133,244,0.1); color: var(--gemini); border-color: rgba(66,133,244,0.3); }
+  .past-mode-pill.algo    { background: rgba(255,170,0,0.1); color: var(--warn); border-color: rgba(255,170,0,0.3); }
+  .past-meta-mini {
+    font-family: var(--mono);
+    font-size: 0.6rem;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+  }
+
+  .past-item-body {
+    display: none;
+    border-top: 1px solid var(--border);
+    padding: 14px;
+    background: var(--bg);
+    animation: flashIn 0.2s ease;
+  }
+  .past-item.expanded .past-item-body { display: block; }
+  .past-section-title {
+    font-family: var(--mono);
+    font-size: 0.6rem;
+    color: var(--muted);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    margin: 14px 0 8px 0;
+  }
+  .past-section-title:first-child { margin-top: 0; }
+
+  .past-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .past-summary-cell {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 8px 10px;
+  }
+  .past-summary-cell .lbl { font-family: var(--mono); font-size: 0.55rem; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+  .past-summary-cell .val { font-family: var(--mono); font-size: 0.95rem; color: var(--text); font-weight: 700; margin-top: 2px; }
+
+  .past-graphs-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .past-graph-cell {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 10px;
+  }
+  .past-graph-cell.ai { border-color: rgba(66,133,244,0.25); }
+  .past-graph-cell.algo { border-color: rgba(255,170,0,0.22); }
+  .past-graph-cell .pg-title {
+    font-family: var(--mono); font-size: 0.6rem; letter-spacing: 0.1em;
+    margin-bottom: 6px; text-transform: uppercase;
+  }
+  .past-graph-cell.ai .pg-title { color: var(--gemini); }
+  .past-graph-cell.algo .pg-title { color: var(--warn); }
+  .past-graph-cell canvas { width: 100% !important; height: 160px !important; }
+
+  .past-log-box {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    height: 200px;
+    overflow-y: auto;
+    padding: 10px;
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    line-height: 1.7;
+    color: var(--muted);
+  }
+  .past-log-box::-webkit-scrollbar { width: 4px; }
+  .past-log-box::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+  .past-log-line { display: grid; grid-template-columns: 38px 1fr; gap: 8px; padding: 1px 0; }
+  .past-log-line .t { color: var(--muted); }
+  .past-log-line .m { color: var(--text); word-break: break-word; }
+
+  .past-empty {
+    text-align: center;
+    padding: 30px 20px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 0.7rem;
+  }
+
+  @media (max-width: 900px) { .main-grid { grid-template-columns: 1fr; } .stats-row { grid-template-columns: 1fr 1fr; } .dual-graph-grid { grid-template-columns: 1fr; } .past-graphs-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 600px) { .segment-row { grid-template-columns: 1fr 1fr; } .stats-row { grid-template-columns: 1fr 1fr; } .field-row { grid-template-columns: 1fr; } .field-row-3 { grid-template-columns: 1fr 1fr; } }
+  @keyframes flashIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap header-inner">
+    <div>
+      <div class="logo">Rail<span>Sim</span></div>
+      <div class="logo-sub">Groq AI-Powered Railway Simulator</div>
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div id="runningIndicator" class="running-indicator" style="display:none;">
+        <div class="blink"></div> SIMULATION RUNNING
+      </div>
+      <div id="geminiIndicator" style="display:none;" class="gemini-status">
+        <div class="gblink"></div> GROQ ACTIVE
+      </div>
+      <div id="firebaseIndicator" style="display:none;" class="firebase-status">
+        <div class="fblink"></div> FIREBASE SAVING
+      </div>
+      <div class="badge badge-firebase">FIREBASE RT</div>
+      <div class="badge badge-gemini">GROQ AI</div>
+      <div class="badge badge-dual">DUAL TRACK</div>
+      <div class="badge badge-ml">AI-POWERED</div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="main-grid">
+
+    <!-- LEFT: CONFIG PANEL -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
+
+      <!-- MODE INFO -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Run Mode — Comparison</div>
+        <div class="panel-body">
+          <div style="font-family:var(--mono);font-size:0.65rem;color:var(--muted);line-height:1.7;">
+            <span style="color:var(--accent3);font-weight:700;">DUAL RUN MODE:</span>
+            Pressing <span style="color:var(--accent);">Run</span> executes <strong style="color:var(--gemini);">AI (Groq)</strong> first,
+            then re-runs the same setup with the <strong style="color:var(--warn);">Algorithm</strong>.
+            Both graphs are saved separately and shown side-by-side for direct comparison.
+          </div>
+        </div>
+      </div>
+
+      <!-- ROUTE CONFIG -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Route Configuration</div>
+        <div class="panel-body">
+          <div class="section-label">Track Segments (shared by both rails)</div>
+          <div class="route-header-row">
+            <span>FROM</span><span>TO</span><span>DIST(km)</span><span>MAX SPD</span><span></span>
+          </div>
+          <div class="route-inputs" id="routeInputs"></div>
+          <button class="btn btn-ghost btn-sm" style="margin-top:10px;" onclick="addSegment()">+ Add Segment</button>
+        </div>
+      </div>
+
+      <!-- TRAIN CONFIG — no rail selector -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Train Fleet</div>
+        <div class="panel-body">
+          <div class="rail-assign-notice">
+            🤖 <strong>Rail auto-assigned</strong> by AI/Algorithm at simulation start. The AI may re-assign rails mid-simulation for better time management.
+          </div>
+          <div class="section-label">Add Train</div>
+          <div class="field-row">
+            <div class="field"><label>Train Name</label><input type="text" id="trainName" placeholder="e.g. Local_1" /></div>
+            <div class="field"><label>Type</label>
+              <select id="trainType"><option value="LOCAL">LOCAL</option><option value="EXPRESS">EXPRESS</option><option value="GOODS">GOODS</option></select>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field"><label>Departure (min)</label><input type="number" id="trainDepart" value="0" min="0" /></div>
+            <div class="field"><label>Max Speed (km/h)</label><input type="number" id="trainSpeed" value="90" min="10" max="300" /></div>
+          </div>
+          <button class="btn btn-ghost btn-sm btn-full" onclick="addTrain()">+ Add Train</button>
+          <div class="divider"></div>
+          <div class="section-label">Fleet <span style="color:var(--muted);font-size:0.55rem;">(rail assigned at run time)</span></div>
+          <div class="trains-list" id="trainsList"><div class="empty-state">No trains added yet</div></div>
+        </div>
+      </div>
+
+      <!-- ML SETTINGS -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Model Settings</div>
+        <div class="panel-body">
+          <div class="field">
+            <label>Delay Model Sensitivity (0–1)</label>
+            <input type="range" id="delaySensitivity" min="0" max="1" step="0.05" value="0.5"
+              style="width:100%;accent-color:var(--accent);"
+              oninput="document.getElementById('delayVal').textContent=this.value">
+          </div>
+          <div style="font-family:var(--mono);font-size:0.7rem;color:var(--accent);margin-bottom:12px;">Value: <span id="delayVal">0.5</span></div>
+          <div class="field"><label>Congestion Threshold (trains/rail)</label><input type="number" id="congestionThresh" value="2" min="1" max="10" /></div>
+          <div class="field"><label>Max Simulation Time (min)</label><input type="number" id="maxSimTime" value="300" min="50" max="2000" /></div>
+          <div class="field"><label>Groq Call Interval (ticks) <span style="color:var(--danger);font-size:0.6rem;">↑ = fewer API calls</span></label><input type="number" id="geminiInterval" value="50" min="10" max="300" /></div>
+          <div style="font-family:var(--mono);font-size:0.62rem;color:var(--muted);margin-bottom:8px;">
+            Est. Groq calls/run: <span id="estimatedCalls" style="color:var(--gemini);">~8</span>
+            &nbsp;|&nbsp; API calls used: <span id="geminiCallCount" style="color:var(--accent);">0</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- API KEY MANAGER -->
+      <div class="panel gemini-panel" id="apiKeyPanel">
+        <div class="panel-header">
+          <div class="dot gemini-dot"></div>
+          <span style="color:var(--gemini);">Groq API Key Manager</span>
+          <span id="activeKeyBadge" style="margin-left:auto;font-family:var(--mono);font-size:0.6rem;padding:2px 8px;border-radius:2px;background:rgba(66,133,244,0.15);color:var(--gemini);border:1px solid rgba(66,133,244,0.3);">KEY 1 ACTIVE</span>
+        </div>
+        <div class="panel-body" style="padding:16px;">
+          <div style="font-family:var(--mono);font-size:0.6rem;color:var(--muted);margin-bottom:12px;line-height:1.6;">
+            Add multiple Groq API keys and switch between them when a daily limit is hit. The active key is used for all Groq calls.
+          </div>
+          <div id="apiKeyList" style="display:flex;flex-direction:column;gap:8px;"></div>
+          <button class="btn btn-ghost btn-sm" style="margin-top:10px;width:100%;" onclick="addApiKeySlot()">+ Add Another Key</button>
+          <div id="apiKeyStatus" style="margin-top:10px;font-family:var(--mono);font-size:0.62rem;display:none;padding:7px 10px;border-radius:3px;"></div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- RIGHT: SIM OUTPUT -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
+
+      <!-- CONTROLS + DUAL-TRACK VISUAL -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Simulation Control</div>
+        <div class="panel-body">
+          <div class="section-label">Dual-Track Overview</div>
+          <div class="rail-legend">
+            <div class="legend-item"><div class="legend-dot r1"></div> Rail 1</div>
+            <div class="legend-item"><div class="legend-dot r2"></div> Rail 2</div>
+          </div>
+          <div class="dual-track-visual" id="dualTrackVisual">
+            <div class="rail-row r1-row">
+              <div class="rail-label-tag r1">RAIL 1</div>
+              <div class="rail-track-wrap" id="railWrap1">
+                <div class="track-line r1" id="trackLine1"></div>
+                <div class="station-dots" id="stationDots1"></div>
+                <div class="train-dots-wrap" id="trainDots1"></div>
+              </div>
+            </div>
+            <div class="rail-row r2-row">
+              <div class="rail-label-tag r2">RAIL 2</div>
+              <div class="rail-track-wrap" id="railWrap2">
+                <div class="track-line r2" id="trackLine2"></div>
+                <div class="station-dots" id="stationDots2"></div>
+                <div class="train-dots-wrap" id="trainDots2"></div>
+              </div>
+            </div>
+          </div>
+          <div class="progress-bar-wrap">
+            <div class="progress-bar-label"><span>Simulation Progress</span><span id="progressText">T=0 / 300</span></div>
+            <div class="progress-bar-track"><div class="progress-bar-fill" id="progressBar"></div></div>
+          </div>
+          <div class="speed-control">
+            <span class="speed-label">Speed</span>
+            <div class="speed-btns">
+              <button class="speed-btn active" onclick="setSpeed(200,this)">1×</button>
+              <button class="speed-btn" onclick="setSpeed(80,this)">3×</button>
+              <button class="speed-btn" onclick="setSpeed(20,this)">10×</button>
+              <button class="speed-btn" onclick="setSpeed(1,this)">MAX</button>
+            </div>
+          </div>
+          <div class="action-row">
+            <button class="btn btn-accent" id="runBtn" onclick="runSimulation()">▶ Run Comparison (AI then Algorithm)</button>
+            <button class="btn btn-ghost" onclick="resetSimulation()">↺ Reset</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- LIVE STATS -->
+      <div class="stats-row">
+        <div class="stat-box"><div class="stat-label">Current Time</div><div class="stat-value" id="statTime">0</div></div>
+        <div class="stat-box"><div class="stat-label">Rail 1 Active</div><div class="stat-value r1c" id="statActive1">0</div></div>
+        <div class="stat-box"><div class="stat-label">Rail 2 Active</div><div class="stat-value r2c" id="statActive2">0</div></div>
+        <div class="stat-box"><div class="stat-label">Congestion Events</div><div class="stat-value danger" id="statCongestion">0</div></div>
+      </div>
+
+      <!-- GROQ AI COMMUNICATION LOG -->
+      <div class="panel gemini-panel">
+        <div class="panel-header">
+          <div class="dot gemini-dot"></div>
+          <span style="color:var(--gemini);">Groq ↔ Simulation Communication</span>
+        </div>
+        <div class="panel-body" style="padding:14px;">
+          <div class="gemini-thinking" id="geminiThinking">
+            <span style="color:var(--gemini);">✦ Groq AI is analyzing track conditions</span>
+            <div class="think-dots"><span>.</span><span>.</span><span>.</span></div>
+          </div>
+          <div class="gemini-comm-box" id="geminiCommBox">
+            <div style="color:var(--muted);font-size:0.68rem;font-style:italic;">// Groq AI communication will appear here during AI-mode simulation...</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- GROQ AI INSTRUCTIONS -->
+      <div class="panel gemini-panel">
+        <div class="panel-header">
+          <div class="dot gemini-dot"></div>
+          <span style="color:var(--gemini);">Groq AI Instructions to Trains</span>
+        </div>
+        <div class="panel-body" style="padding:14px;">
+          <div class="gemini-instructions-box" id="geminiInstrBox">
+            <div style="color:var(--muted);font-size:0.68rem;font-style:italic;">// Train instructions issued by Groq AI will appear here...</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- COMPARISON LINE GRAPHS — AI and ALGORITHM SIDE BY SIDE -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Delay Comparison — AI vs Algorithm (Sequential Runs)</div>
+        <div class="panel-body">
+
+          <!-- live banner showing which run is currently happening -->
+          <div class="run-progress-banner" id="runBanner">
+            <span class="step-num" id="runBannerStep">1/2</span>
+            <span id="runBannerText">Running AI simulation...</span>
+          </div>
+
+          <div class="dual-graph-grid">
+            <!-- AI graph (run first) -->
+            <div class="single-graph-box ai-box is-pending" id="aiGraphBox">
+              <div class="graph-box-header">
+                <div class="title-with-dot">
+                  <div class="gb-dot"></div>
+                  <span class="gb-title">✦ AI (Groq) Run</span>
+                </div>
+                <div class="gb-status-pill pending" id="aiStatusPill">PENDING</div>
+              </div>
+              <div class="gb-canvas-wrap">
+                <canvas id="aiChart"></canvas>
+              </div>
+              <div class="gb-stats-row">
+                <span>Pts: <span class="val" id="aiPtCount">0</span></span>
+                <span>Avg delay: <span class="val" id="aiAvgDelay">–</span> min</span>
+                <span>Max: <span class="val" id="aiMaxDelay">–</span> min</span>
+              </div>
+            </div>
+
+            <!-- Algorithm graph (runs after AI) -->
+            <div class="single-graph-box algo-box is-pending" id="algoGraphBox">
+              <div class="graph-box-header">
+                <div class="title-with-dot">
+                  <div class="gb-dot"></div>
+                  <span class="gb-title">⚙ Algorithm Run</span>
+                </div>
+                <div class="gb-status-pill pending" id="algoStatusPill">PENDING</div>
+              </div>
+              <div class="gb-canvas-wrap">
+                <canvas id="algoChart"></canvas>
+              </div>
+              <div class="gb-stats-row">
+                <span>Pts: <span class="val" id="algoPtCount">0</span></span>
+                <span>Avg delay: <span class="val" id="algoAvgDelay">–</span> min</span>
+                <span>Max: <span class="val" id="algoMaxDelay">–</span> min</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- FIREBASE STATUS PANEL -->
+      <div class="panel firebase-panel">
+        <div class="panel-header">
+          <div class="dot firebase-dot"></div>
+          <span style="color:var(--warn);">Firebase Realtime Database — Save Log</span>
+        </div>
+        <div class="panel-body" style="padding:14px;">
+          <div style="font-family:var(--mono);font-size:0.62rem;color:var(--muted);margin-bottom:8px;">
+            Session ID: <span id="fbSessionId" style="color:var(--warn);">–</span>
+          </div>
+          <div class="fb-log-box" id="fbLogBox">
+            <div style="color:var(--muted);font-style:italic;">// Firebase save events will appear here...</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PAST SESSIONS PANEL -->
+      <div class="panel firebase-panel" id="pastSessionsPanel">
+        <div class="panel-header">
+          <div class="dot firebase-dot"></div>
+          <span style="color:var(--warn);">Past Sessions — Firebase History</span>
+          <button class="btn btn-ghost btn-sm" style="margin-left:auto;padding:4px 10px;font-size:0.6rem;" onclick="loadPastSessions()">↻ REFRESH</button>
+        </div>
+        <div class="panel-body" style="padding:14px;">
+          <div class="past-tab-bar">
+            <button class="past-tab-btn active" id="pastTabAll" onclick="filterPastSessions('all')">ALL</button>
+            <button class="past-tab-btn" id="pastTabCompare" onclick="filterPastSessions('compare')">COMPARE</button>
+            <button class="past-tab-btn" id="pastTabAi" onclick="filterPastSessions('gemini')">AI ONLY</button>
+            <button class="past-tab-btn" id="pastTabAlgo" onclick="filterPastSessions('algo')">ALGO ONLY</button>
+          </div>
+          <div class="past-list" id="pastList">
+            <div class="past-empty">// Click <strong>↻ REFRESH</strong> to load past sessions from Firebase</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SIMULATION LOG -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Simulation Log</div>
+        <div class="panel-body" style="padding:0;">
+          <div class="log-container" id="logContainer">
+            <div class="log-line"><div class="log-msg system">// Configure route and trains, then press Run</div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TRAIN STATUS TABLE -->
+      <div class="panel">
+        <div class="panel-header"><div class="dot"></div> Train Status</div>
+        <div style="overflow-x:auto;">
+          <table class="status-table">
+            <thead>
+              <tr>
+                <th>Train</th><th>Type</th><th>Rail</th><th>Section</th><th>Remaining</th><th>Status</th><th>Delay (min)</th>
+              </tr>
+            </thead>
+            <tbody id="statusBody">
+              <tr><td colspan="7" class="empty-state">Run simulation to see live status</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- PERFORMANCE REPORT -->
+      <div class="panel" id="reportPanel" style="display:none;">
+        <div class="panel-header"><div class="dot"></div> Performance Report</div>
+        <div class="panel-body"><div class="report-grid" id="reportGrid"></div></div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<script>
+// ─── API KEY MANAGER ──────────────────────────────────────────────────────────
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODEL   = 'llama-3.3-70b-versatile';
+
+const apiKeys = [
+  { key: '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', label: 'Key 1', status: 'active', callCount: 0, visible: false }
+];
+let activeKeyIdx = 0;
+
+function getActiveApiKey() {
+  return apiKeys[activeKeyIdx]?.key || '';
+}
+
+function toggleKeyVisibility(idx) {
+  apiKeys[idx].visible = !apiKeys[idx].visible;
+  renderApiKeyList();
+}
+
+function renderApiKeyList() {
+  const list = document.getElementById('apiKeyList');
+  if (!list) return;
+  list.innerHTML = '';
+  apiKeys.forEach((k, i) => {
+    const isActive = i === activeKeyIdx;
+    const slot = document.createElement('div');
+    slot.className = 'api-key-slot' +
+      (isActive ? ' active-slot' : '') +
+      (k.status === 'exhausted' ? ' exhausted-slot' : '');
+    slot.id = `keySlot_${i}`;
+
+    const dotClass =
+      isActive ? 'dot-active' :
+      k.status === 'ok' ? 'dot-ok' :
+      k.status === 'exhausted' ? 'dot-exhaust' :
+      k.status === 'error' ? 'dot-error' : '';
+
+    // Note: input is always type="text" so paste works; visual masking is done via CSS class.
+    // When visible=false, the .masked class applies -webkit-text-security: disc.
+    const maskedClass = k.visible ? '' : 'masked';
+    const eyeIcon = k.visible ? '🙈' : '👁';
+    const eyeTitle = k.visible ? 'Hide key' : 'Show key';
+
+    slot.innerHTML = `
+      <div class="key-num ${isActive ? 'active-num' : ''}">KEY ${i + 1}</div>
+      <input class="key-input ${maskedClass}" id="keyInput_${i}" type="text"
+        placeholder="Paste Groq API key (gsk_…)"
+        value="${k.key}"
+        onblur="updateApiKey(${i}, this.value)"
+        autocomplete="off" spellcheck="false" autocorrect="off" />
+      <button class="key-eye-btn ${k.visible ? 'is-shown' : ''}" onclick="toggleKeyVisibility(${i})" title="${eyeTitle}">${eyeIcon}</button>
+      <div class="key-dot ${dotClass}" title="${k.status || 'unused'}"></div>
+      <div class="key-actions">
+        ${!isActive ? `<button class="key-btn use-btn" onclick="setActiveKey(${i})">USE</button>` : '<button class="key-btn active-use" disabled>ACTIVE</button>'}
+        <button class="key-btn" onclick="testApiKey(${i})" title="Test key">TEST</button>
+        ${apiKeys.length > 1 ? `<button class="key-btn del-btn" onclick="removeApiKey(${i})">✕</button>` : ''}
+      </div>
+    `;
+    list.appendChild(slot);
+  });
+
+  // Update active badge
+  const badge = document.getElementById('activeKeyBadge');
+  if (badge) badge.textContent = `KEY ${activeKeyIdx + 1} ACTIVE`;
+}
+
+function addApiKeySlot() {
+  apiKeys.push({ key: '', label: `Key ${apiKeys.length + 1}`, status: 'unused', callCount: 0, visible: true });
+  renderApiKeyList();
+  // Focus the new input
+  setTimeout(() => {
+    const inp = document.getElementById(`keyInput_${apiKeys.length - 1}`);
+    if (inp) inp.focus();
+  }, 50);
+}
+
+function updateApiKey(idx, val) {
+  apiKeys[idx].key = val.trim();
+  apiKeys[idx].status = val.trim() ? 'unused' : 'unused';
+  renderApiKeyList();
+}
+
+function removeApiKey(idx) {
+  if (apiKeys.length <= 1) return;
+  apiKeys.splice(idx, 1);
+  if (activeKeyIdx >= apiKeys.length) activeKeyIdx = apiKeys.length - 1;
+  renderApiKeyList();
+}
+
+function setActiveKey(idx) {
+  activeKeyIdx = idx;
+  apiKeys[idx].callCount = 0; // reset call count for new key
+  renderApiKeyList();
+  showApiKeyStatus(`Switched to Key ${idx + 1}`, 'ok');
+  // Reset per-session call counter display
+  geminiCallCount = 0;
+  const el = document.getElementById('geminiCallCount');
+  if (el) el.textContent = '0';
+}
+
+async function testApiKey(idx) {
+  const key = apiKeys[idx].key.trim();
+  if (!key) { showApiKeyStatus('No key entered for slot ' + (idx + 1), 'error'); return; }
+
+  showApiKeyStatus(`Testing Key ${idx + 1}…`, 'testing');
+  apiKeys[idx].status = 'testing';
+  renderApiKeyList();
+
+  try {
+    const res = await fetch(GROQ_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${key}`
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        messages: [{ role: 'user', content: 'Reply with just the word OK.' }],
+        max_tokens: 5
+      })
+    });
+    const data = await res.json();
+    if (res.status === 429 || data?.error?.code === 'rate_limit_exceeded') {
+      apiKeys[idx].status = 'exhausted';
+      showApiKeyStatus(`Key ${idx + 1} rate-limited — switch to another key`, 'warn');
+    } else if (data?.error) {
+      apiKeys[idx].status = 'error';
+      showApiKeyStatus(`Key ${idx + 1} error: ${data.error.message || 'Invalid key'}`, 'error');
+    } else if (data?.choices?.[0]?.message) {
+      apiKeys[idx].status = 'ok';
+      showApiKeyStatus(`Key ${idx + 1} is valid ✓`, 'ok');
+    } else {
+      apiKeys[idx].status = 'ok';
+      showApiKeyStatus(`Key ${idx + 1} responded ✓`, 'ok');
+    }
+  } catch (e) {
+    apiKeys[idx].status = 'error';
+    showApiKeyStatus(`Key ${idx + 1} test failed: ${e.message}`, 'error');
+  }
+  renderApiKeyList();
+}
+
+function showApiKeyStatus(msg, type) {
+  const el = document.getElementById('apiKeyStatus');
+  if (!el) return;
+  el.style.display = 'block';
+  el.textContent = msg;
+  el.style.background =
+    type === 'ok'      ? 'rgba(0,230,118,0.08)' :
+    type === 'error'   ? 'rgba(255,71,87,0.08)' :
+    type === 'warn'    ? 'rgba(255,170,0,0.08)' :
+    'rgba(66,133,244,0.08)';
+  el.style.color =
+    type === 'ok'    ? 'var(--success)' :
+    type === 'error' ? 'var(--danger)'  :
+    type === 'warn'  ? 'var(--warn)'    :
+    'var(--gemini)';
+  el.style.border = `1px solid ${
+    type === 'ok'    ? 'rgba(0,230,118,0.2)'  :
+    type === 'error' ? 'rgba(255,71,87,0.2)'  :
+    type === 'warn'  ? 'rgba(255,170,0,0.2)'  :
+    'rgba(66,133,244,0.2)'
+  }`;
+  clearTimeout(el._hideTimer);
+  if (type === 'ok') el._hideTimer = setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
+// Mark active key as exhausted when quota error is hit, auto-suggest next
+function handleQuotaExhausted() {
+  apiKeys[activeKeyIdx].status = 'exhausted';
+  renderApiKeyList();
+  const nextIdx = apiKeys.findIndex((k, i) => i !== activeKeyIdx && k.status !== 'exhausted' && k.key.trim());
+  if (nextIdx !== -1) {
+    showApiKeyStatus(`Key ${activeKeyIdx + 1} exhausted — auto-switched to Key ${nextIdx + 1}`, 'warn');
+    setActiveKey(nextIdx);
+  } else {
+    showApiKeyStatus(`Key ${activeKeyIdx + 1} quota exhausted. Add a new key above.`, 'error');
+  }
+}
+
+// ─── STATE ────────────────────────────────────────────────────────────────────
+let trains = [];
+let route = [];
+let simInterval = null;
+let simSpeed = 200;
+let congestionCount = 0;
+let currentMode = 'gemini';  // current run-phase mode: 'gemini' first then 'algo'
+let geminiTrainingData = [];
+
+// ── DUAL-GRAPH STATE ─────────────────────────────────────────────────────────
+// Each run (AI / Algo) gets its own labels + delays array.
+let aiLabels = [];
+let aiDelays = [];
+let algoLabels = [];
+let algoDelays = [];
+let aiChartObj = null;
+let algoChartObj = null;
+
+let geminiCallCount = 0;  // tracks total Gemini API calls this session
+let _lastBatchResults = new Map();  // cache last batch result for reuse between intervals
+let _lastBatchTime = -1;            // tick when last batch was fetched
+
+// Update estimated calls display when interval changes
+document.getElementById('geminiInterval').addEventListener('input', function() {
+  const interval = parseInt(this.value) || 50;
+  const maxTime = parseInt(document.getElementById('maxSimTime').value) || 300;
+  const est = 1 + Math.ceil(maxTime / interval) + 1; // rail assign + batches + possible switch
+  document.getElementById('estimatedCalls').textContent = '~' + est;
+});
+document.getElementById('maxSimTime').addEventListener('input', function() {
+  const interval = parseInt(document.getElementById('geminiInterval').value) || 50;
+  const maxTime = parseInt(this.value) || 300;
+  const est = 1 + Math.ceil(maxTime / interval) + 1;
+  document.getElementById('estimatedCalls').textContent = '~' + est;
+});
+const defaultRoute = [
+  { from: "Chinchwad",   to: "Pimpri",      distance: 2.5, maxSpeed: 80 },
+  { from: "Pimpri",      to: "Akurdi",       distance: 3.0, maxSpeed: 90 },
+  { from: "Akurdi",      to: "Nigdi",        distance: 2.8, maxSpeed: 85 },
+  { from: "Nigdi",       to: "Sangvi",       distance: 4.2, maxSpeed: 100 },
+  { from: "Sangvi",      to: "Khadki",       distance: 3.6, maxSpeed: 90 },
+  { from: "Khadki",      to: "Shivajinagar", distance: 2.1, maxSpeed: 75 },
+];
+
+const defaultTrains = [
+  { name: "Local_1",   type: "LOCAL",   departureTime: 0, maxSpeed: 90  },
+  { name: "Express_1", type: "EXPRESS", departureTime: 0, maxSpeed: 120 },
+  { name: "Goods_1",   type: "GOODS",   departureTime: 2, maxSpeed: 60  },
+  { name: "Local_2",   type: "LOCAL",   departureTime: 4, maxSpeed: 85  },
+];
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+function init() {
+  defaultRoute.forEach(r => addSegment(r));
+  defaultTrains.forEach(t => addTrainData(t));
+  renderStationDots();
+  initCharts();
+  renderApiKeyList();
+}
+
+// ─── FIREBASE LOG HELPER ───────────────────────────────────────────────────────
+function fbLogUI(msg) {
+  const box = document.getElementById('fbLogBox');
+  const d = document.createElement('div');
+  d.className = 'fb-entry';
+  d.innerHTML = `⬆ <span>${new Date().toLocaleTimeString()}</span> ${msg}`;
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+}
+
+// ─── MODE (legacy stub — kept for any external callers; comparison runs both) ──
+function setMode(mode) { /* deprecated — comparison runs both AI then Algorithm */ }
+
+// ─── ROUTE ────────────────────────────────────────────────────────────────────
+function addSegment(data) {
+  const container = document.getElementById('routeInputs');
+  const id = Date.now() + Math.random();
+  const div = document.createElement('div');
+  div.className = 'segment-row';
+  div.dataset.id = id;
+  const inp = (type, cls, ph, val, extra='') =>
+    `<input type="${type}" placeholder="${ph}" value="${val}" class="${cls}" ${extra}
+      style="font-family:var(--mono);font-size:0.7rem;background:var(--surface2);
+             border:1px solid var(--border);color:var(--text);padding:7px 8px;
+             border-radius:3px;outline:none;width:100%;">`;
+  div.innerHTML =
+    inp('text',   'seg-from',  'From', data?.from     || '') +
+    inp('text',   'seg-to',    'To',   data?.to       || '') +
+    inp('number', 'seg-dist',  'km',   data?.distance || '', 'min="0.1" step="0.1"') +
+    inp('number', 'seg-speed', 'km/h', data?.maxSpeed || '', 'min="10"') +
+    `<button class="btn-remove" onclick="removeSegment('${id}')">×</button>`;
+  container.appendChild(div);
+  renderStationDots();
+}
+
+function removeSegment(id) {
+  document.querySelector(`[data-id="${id}"]`)?.remove();
+  renderStationDots();
+}
+
+function getRoute() {
+  const rows = document.querySelectorAll('#routeInputs .segment-row');
+  const r = [];
+  rows.forEach(row => {
+    const from  = row.querySelector('.seg-from').value.trim();
+    const to    = row.querySelector('.seg-to').value.trim();
+    const dist  = parseFloat(row.querySelector('.seg-dist').value);
+    const speed = parseFloat(row.querySelector('.seg-speed').value);
+    if (from && to && dist > 0 && speed > 0) r.push({ from, to, distance: dist, maxSpeed: speed });
+  });
+  return r;
+}
+
+// ─── TRAIN MANAGEMENT ─────────────────────────────────────────────────────────
+function addTrain() {
+  const name   = document.getElementById('trainName').value.trim();
+  const type   = document.getElementById('trainType').value;
+  const depart = parseInt(document.getElementById('trainDepart').value) || 0;
+  const speed  = parseFloat(document.getElementById('trainSpeed').value) || 90;
+  if (!name) { alert('Please enter a train name'); return; }
+  addTrainData({ name, type, departureTime: depart, maxSpeed: speed });
+  document.getElementById('trainName').value = '';
+}
+
+function addTrainData(data) {
+  trains.push({ ...data, id: Date.now() + Math.random(), rail: null }); // rail = null until assigned
+  renderTrainsList();
+}
+
+function removeTrain(id) {
+  trains = trains.filter(t => t.id !== id);
+  renderTrainsList();
+}
+
+function renderTrainsList() {
+  const el = document.getElementById('trainsList');
+  if (trains.length === 0) { el.innerHTML = '<div class="empty-state">No trains added yet</div>'; return; }
+  el.innerHTML = trains.map(t => `
+    <div class="train-card ${t.type}">
+      <div class="train-info">
+        <div class="train-name">${t.name}</div>
+        <div class="train-meta">Depart: T+${t.departureTime}m &nbsp;|&nbsp; Max: ${t.maxSpeed} km/h</div>
+      </div>
+      <div class="train-badges">
+        <span class="train-type-badge">${t.type}</span>
+        <span class="rail-badge ${t.rail ? 'r'+t.rail : 'pending'}">${t.rail ? 'R'+t.rail : 'AUTO'}</span>
+      </div>
+      <button class="btn-remove" onclick="removeTrain(${t.id})">×</button>
+    </div>
+  `).join('');
+}
+
+// ─── AUTO RAIL ASSIGNMENT (Algorithm) ─────────────────────────────────────────
+// Assigns rails based on priority and load balancing
+function autoAssignRailsAlgo(simTrains) {
+  const priority = { EXPRESS: 3, LOCAL: 2, GOODS: 1 };
+  // Sort by priority desc, then departureTime asc
+  const sorted = [...simTrains].sort((a, b) =>
+    (priority[b.type] - priority[a.type]) || (a.departureTime - b.departureTime)
+  );
+  let r1Count = 0, r2Count = 0;
+  sorted.forEach(t => {
+    // Assign to less loaded rail; EXPRESS always starts on Rail 1
+    if (t.type === 'EXPRESS') {
+      t.rail = 1; r1Count++;
+    } else if (r1Count <= r2Count) {
+      t.rail = 1; r1Count++;
+    } else {
+      t.rail = 2; r2Count++;
+    }
+    // Save to Firebase
+    if (window.fbSaveRailAssignment) {
+      window.fbSaveRailAssignment(t.name, t.rail, `Algo auto-assign: ${t.type} priority=${priority[t.type]}`);
+      fbLogUI(`Rail assigned: ${t.name} → R${t.rail}`);
+    }
+    log(0, `🛤 [AutoAssign] ${t.name} (${t.type}) → Rail ${t.rail}`, 'rail-assign');
+  });
+}
+
+// ─── GEMINI RAIL ASSIGNMENT ────────────────────────────────────────────────────
+async function geminiAssignRails(simTrains) {
+  const trainList = simTrains.map(t =>
+    `${t.name} | Type: ${t.type} | Depart: T+${t.departureTime}m | MaxSpeed: ${t.maxSpeed}km/h`
+  ).join('\n');
+
+  const prompt = `You are a railway traffic management AI. Assign each train to Rail 1 or Rail 2 for optimal time management. Balance the load: prefer faster/higher-priority trains on Rail 1. EXPRESS trains get highest priority. Respond ONLY with valid JSON like:
+{"assignments": [{"name": "Train_1", "rail": 1, "reason": "Express priority"}, ...]}
+
+Trains to assign:
+${trainList}
+
+Rules: 
+- Rail 1 for EXPRESS and faster LOCAL trains
+- Rail 2 for GOODS and slower trains  
+- Try to balance load (similar number of trains per rail)
+- Consider departure times to avoid bunching`;
+
+  const rawText = await askGemini(prompt);
+  let parsed = null;
+  if (rawText) {
+    try {
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      if (jsonMatch) parsed = JSON.parse(jsonMatch[0]);
+    } catch(e) {}
+  }
+
+  if (parsed && parsed.assignments) {
+    parsed.assignments.forEach(a => {
+      const t = simTrains.find(x => x.name === a.name);
+      if (t) {
+        t.rail = a.rail === 2 ? 2 : 1;
+        log(0, `✦ [Groq] ${t.name} → Rail ${t.rail}: ${a.reason || ''}`, 'gemini-msg');
+        if (window.fbSaveRailAssignment) {
+          window.fbSaveRailAssignment(t.name, t.rail, `Groq: ${a.reason || 'AI assigned'}`);
+          fbLogUI(`Groq assigned: ${t.name} → R${t.rail}`);
+        }
+      }
+    });
+  } else {
+    // Fallback to algo assignment
+    log(0, `✦ [Groq] Rail assignment failed, falling back to algorithm`, 'gemini-msg');
+    autoAssignRailsAlgo(simTrains);
+  }
+}
+
+// ─── GEMINI MID-SIM RAIL REASSIGNMENT ────────────────────────────────────────
+async function geminiConsiderRailSwitch(train, seg, currDensity, time, blockOccupancy) {
+  const otherRail = train.rail === 1 ? 2 : 1;
+  const otherRailDensity = blockOccupancy[otherRail - 1].filter(b => b !== null).length;
+
+  // Only consider switch if current rail is significantly more congested
+  if (currDensity - otherRailDensity < 2) return null;
+
+  const prompt = `Railway AI: Should train ${train.name} (${train.type}) switch from Rail ${train.rail} to Rail ${otherRail}?
+Current Rail ${train.rail} density: ${currDensity} trains. Other Rail ${otherRail} density: ${otherRailDensity} trains.
+Segment: ${seg.from}→${seg.to}. Simulation time: T=${time}.
+Respond ONLY with JSON: {"switch": true/false, "reason": "..."}`;
+
+  const rawText = await askGemini(prompt);
+  let parsed = null;
+  if (rawText) {
+    try {
+      const jsonMatch = rawText.match(/\{[\s\S]*?\}/);
+      if (jsonMatch) parsed = JSON.parse(jsonMatch[0]);
+    } catch(e) {}
+  }
+  return parsed;
+}
+
+// ─── STATION DOTS ─────────────────────────────────────────────────────────────
+function renderStationDots() {
+  const r = getRoute();
+  [1, 2].forEach(railNum => {
+    const el = document.getElementById(`stationDots${railNum}`);
+    if (!el) return;
+    if (r.length === 0) { el.innerHTML = ''; return; }
+    const stations = [r[0].from, ...r.map(s => s.to)];
+    el.innerHTML = stations.map((s, i) => `
+      <div class="station-dot r${railNum}-dot ${i === 0 ? 'active' : ''}">
+        <div class="s-label">${s}</div>
+      </div>
+    `).join('');
+  });
+}
+
+// ─── TRAIN DOTS ON TRACKS ─────────────────────────────────────────────────────
+function renderTrainDots(simTrains, routeLen) {
+  [1, 2].forEach(railNum => {
+    const wrap = document.getElementById(`trainDots${railNum}`);
+    if (!wrap) return;
+    const railTrains = simTrains.filter(t => t.rail === railNum && !t.completed && t.currentSection >= 0);
+    wrap.innerHTML = railTrains.map(t => {
+      const pct = Math.max(2, Math.min(95, ((t.currentSection + 0.5) / routeLen) * 100));
+      return `<div class="train-dot ${t.type}" style="left:calc(${pct}% - 7px);" title="${t.name}">${t.name.slice(0,2)}</div>`;
+    }).join('');
+  });
+}
+
+// ─── SPEED ────────────────────────────────────────────────────────────────────
+function setSpeed(ms, btn) {
+  simSpeed = ms;
+  document.querySelectorAll('.speed-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}
+
+// ─── ALGORITHM ML MODELS ──────────────────────────────────────────────────────
+function predictDelay(distance, speed, trafficDensity, priorityValue) {
+  const sensitivity = parseFloat(document.getElementById('delaySensitivity').value);
+  const base = (distance / speed) * 60 * 0.15;
+  const trafficFactor = 1 + trafficDensity * 0.25;
+  const priorityReduction = priorityValue * 0.1;
+  const delay = base * trafficFactor * (1 - priorityReduction) * sensitivity * (0.8 + Math.random() * 0.4);
+  return Math.max(0, Math.round(delay));
+}
+
+function predictCongestion(distance, speed, trafficDensity, priorityValue) {
+  const threshold = parseInt(document.getElementById('congestionThresh').value);
+  if (trafficDensity >= threshold) {
+    const prob = 0.4 + (trafficDensity - threshold) * 0.15;
+    return Math.random() < prob ? 1 : 0;
+  }
+  return 0;
+}
+
+// ─── GEMINI AI INTEGRATION ────────────────────────────────────────────────────
+function addCommEntry(sender, text) {
+  const box = document.getElementById('geminiCommBox');
+  const entry = document.createElement('div');
+  entry.className = 'comm-entry';
+  entry.innerHTML = `
+    <div class="comm-sender ${sender === 'HTML' ? 'html' : 'gemini'}">${sender === 'HTML' ? '→ SIM→GEMINI' : '← GEMINI→SIM'}</div>
+    <div class="comm-text">${text}</div>
+  `;
+  box.appendChild(entry);
+  box.scrollTop = box.scrollHeight;
+}
+
+function addInstrEntry(time, trainName, instruction, delay) {
+  const box = document.getElementById('geminiInstrBox');
+  const entry = document.createElement('div');
+  entry.className = 'instr-entry';
+  entry.innerHTML = `
+    <div class="instr-time">${String(time).padStart(3,'0')}</div>
+    <div class="instr-text">
+      <span class="instr-badge">${trainName}</span>
+      ${instruction} <span style="color:var(--success);font-size:0.6rem;">[delay:${delay}m]</span>
+    </div>
+  `;
+  box.appendChild(entry);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function askGemini(prompt) {
+  geminiCallCount++;
+  document.getElementById('geminiCallCount').textContent = geminiCallCount;
+  apiKeys[activeKeyIdx].callCount = (apiKeys[activeKeyIdx].callCount || 0) + 1;
+  addCommEntry('HTML', prompt.slice(0, 200) + (prompt.length > 200 ? '...' : ''));
+  document.getElementById('geminiThinking').classList.add('visible');
+
+  const currentKey = getActiveApiKey();
+  if (!currentKey) {
+    document.getElementById('geminiThinking').classList.remove('visible');
+    addCommEntry('GEMINI', '[No API key set — please add a Groq key in the API Key Manager]');
+    showApiKeyStatus('No API key set. Add your Groq key in the Key Manager panel.', 'error');
+    return null;
+  }
+
+  try {
+    const response = await fetch(GROQ_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${currentKey}`
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.3,
+        max_tokens: 150
+      })
+    });
+    const data = await response.json();
+
+    // Detect rate limiting
+    if (response.status === 429 || data?.error?.code === 'rate_limit_exceeded') {
+      document.getElementById('geminiThinking').classList.remove('visible');
+      addCommEntry('GEMINI', `[Key ${activeKeyIdx + 1} rate-limited — switching key…]`);
+      handleQuotaExhausted();
+      return null;
+    }
+
+    const text = data?.choices?.[0]?.message?.content || '{}';
+    document.getElementById('geminiThinking').classList.remove('visible');
+    addCommEntry('GEMINI', text.slice(0, 300) + (text.length > 300 ? '...' : ''));
+    apiKeys[activeKeyIdx].status = 'ok';
+    return text;
+  } catch (e) {
+    document.getElementById('geminiThinking').classList.remove('visible');
+    addCommEntry('GEMINI', `[API Error: ${e.message}] — using fallback values`);
+    if (window.fbLog) window.fbLog(0, `GROQ_ERROR: ${e.message}`, 'error', null);
+    return null;
+  }
+}
+
+// ── BATCHED: one Gemini call for ALL active trains in this tick ──────────────
+// Returns a Map of trainName → { delay, instruction, congestion }
+async function geminiBatchDecideForTrains(activeTrainSegments, time) {
+  const priorityMap = { LOCAL: 2, EXPRESS: 3, GOODS: 1 };
+
+  // Build a compact summary for all trains
+  const trainLines = activeTrainSegments.map(({ train, seg, currDensity }) => {
+    const pv = priorityMap[train.type] || 1;
+    const baseTT = Math.round((seg.distance / Math.min(train.maxSpeed, seg.maxSpeed)) * 60);
+    return `${train.name}|${train.type}|R${train.rail}|${seg.from}->${seg.to}|density:${currDensity}|base:${baseTT}m`;
+  }).join('\n');
+
+  const prompt = `Railway AI. For each train below assign delay (integer 0-15 min). Respond ONLY with JSON array: [{"name":"T1","delay":2,"instruction":"brief","congestion":false},...]
+Rules: EXPRESS≤2, LOCAL 0-5, GOODS≤8. density>3 adds 2+.
+T=${time}
+${trainLines}`;
+
+  const rawText = await askGemini(prompt);
+  const results = new Map();
+
+  // Populate results from Gemini or fall back to algo per train
+  activeTrainSegments.forEach(({ train, seg, currDensity }) => {
+    const pv = priorityMap[train.type] || 1;
+    const algoDelay = predictDelay(seg.distance, train.maxSpeed, currDensity, pv);
+    results.set(train.name, { delay: algoDelay, instruction: 'Proceed normally', congestion: false, algoDelay });
+  });
+
+  if (rawText) {
+    try {
+      const arrMatch = rawText.match(/\[[\s\S]*?\]/);
+      if (arrMatch) {
+        const parsed = JSON.parse(arrMatch[0]);
+        parsed.forEach(item => {
+          if (results.has(item.name)) {
+            const existing = results.get(item.name);
+            results.set(item.name, {
+              delay: Math.max(0, Math.min(15, parseInt(item.delay) || 0)),
+              instruction: item.instruction || 'Proceed at optimal speed',
+              congestion: !!item.congestion,
+              algoDelay: existing.algoDelay
+            });
+          }
+        });
+      }
+    } catch(e) {}
+  }
+
+  return results;
+}
+
+// Legacy single-train wrapper (used only as direct fallback)
+async function geminiDecideForTrain(train, seg, currDensity, time) {
+  const results = await geminiBatchDecideForTrains([{ train, seg, currDensity }], time);
+  const r = results.get(train.name);
+  const priorityMap = { LOCAL: 2, EXPRESS: 3, GOODS: 1 };
+  const pv = priorityMap[train.type] || 1;
+  const algoDelay = predictDelay(seg.distance, train.maxSpeed, currDensity, pv);
+
+  const geminiDelay = r ? r.delay : algoDelay;
+  const instruction = r ? r.instruction : 'Proceed normally';
+  const congestion = r ? r.congestion : false;
+
+  geminiTrainingData.push({ seg: `${seg.from}→${seg.to}`, delay: geminiDelay, algoDelay, trainType: train.type });
+
+  // Push to AI graph (this fallback only runs in AI mode)
+  pushGraphPoint(`T${time}`, geminiDelay);
+
+  addInstrEntry(time, train.name, instruction, geminiDelay);
+  return { delay: geminiDelay, congestion };
+}
+
+// ─── DUAL LINE CHARTS (AI + Algorithm side by side) ───────────────────────────
+function initCharts() {
+  const aiCanvas = document.getElementById('aiChart');
+  const algoCanvas = document.getElementById('algoChart');
+  if (aiCanvas) aiChartObj = { ctx: aiCanvas.getContext('2d'), canvas: aiCanvas };
+  if (algoCanvas) algoChartObj = { ctx: algoCanvas.getContext('2d'), canvas: algoCanvas };
+  drawSingleChart(aiChartObj, aiLabels, aiDelays, '#4285f4', 'rgba(66,133,244,0.10)');
+  drawSingleChart(algoChartObj, algoLabels, algoDelays, '#ffaa00', 'rgba(255,170,0,0.10)');
+}
+
+// Reusable single-line chart renderer.
+// chartObj: { ctx, canvas }
+// labels: array of x-axis strings, delays: array of y-values, lineColor: stroke, fillColor: area fill
+function drawSingleChart(chartObj, labels, delays, lineColor, fillColor, options) {
+  if (!chartObj) return;
+  const { ctx, canvas } = chartObj;
+  const opts = options || {};
+  const W = canvas.offsetWidth || 400;
+  const H = canvas.offsetHeight || 220;
+  canvas.width = W;
+  canvas.height = H;
+
+  ctx.clearRect(0, 0, W, H);
+
+  const padL = 40, padR = 12, padT = 14, padB = 38;
+  const chartW = W - padL - padR;
+  const chartH = H - padT - padB;
+
+  // Background
+  ctx.fillStyle = opts.bg || '#181b22';
+  ctx.fillRect(0, 0, W, H);
+
+  if (!labels || labels.length === 0) {
+    ctx.fillStyle = '#5a5f72';
+    ctx.font = '11px Space Mono, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(opts.emptyText || 'Awaiting run...', W / 2, H / 2);
+    return;
+  }
+
+  // Y scale — pick a sensible max so AI and Algo graphs use comparable scales when both are present.
+  const localMax = Math.max(...delays, 5);
+  const maxVal = (opts.yMax && opts.yMax > localMax ? opts.yMax : localMax) + 2;
+  const n = labels.length;
+
+  // Grid lines
+  const gridLines = 5;
+  for (let i = 0; i <= gridLines; i++) {
+    const y = padT + chartH - (i / gridLines) * chartH;
+    ctx.strokeStyle = '#252830';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + chartW, y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#5a5f72';
+    ctx.font = '8px Space Mono, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(Math.round((i / gridLines) * maxVal), padL - 5, y + 3);
+  }
+
+  // Axis
+  ctx.strokeStyle = '#3a3f50';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(padL, padT);
+  ctx.lineTo(padL, padT + chartH);
+  ctx.lineTo(padL + chartW, padT + chartH);
+  ctx.stroke();
+
+  // Y-axis label
+  ctx.save();
+  ctx.translate(10, padT + chartH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillStyle = '#5a5f72';
+  ctx.font = '7.5px Space Mono, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('DELAY (min)', 0, 0);
+  ctx.restore();
+
+  if (n < 2) {
+    const x = padL + chartW / 2;
+    const y = padT + chartH - (delays[0] / maxVal) * chartH;
+    ctx.fillStyle = lineColor;
+    ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill();
+    return;
+  }
+
+  const xOf = i => padL + (i / (n - 1)) * chartW;
+  const yOf = v => padT + chartH - (v / maxVal) * chartH;
+
+  // Filled area under line
+  ctx.beginPath();
+  ctx.moveTo(xOf(0), padT + chartH);
+  for (let i = 0; i < n; i++) ctx.lineTo(xOf(i), yOf(delays[i]));
+  ctx.lineTo(xOf(n - 1), padT + chartH);
+  ctx.closePath();
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+
+  // Line
+  ctx.beginPath();
+  ctx.strokeStyle = lineColor;
+  ctx.lineWidth = 2.2;
+  ctx.lineJoin = 'round';
+  ctx.setLineDash([]);
+  for (let i = 0; i < n; i++) {
+    i === 0 ? ctx.moveTo(xOf(i), yOf(delays[i])) : ctx.lineTo(xOf(i), yOf(delays[i]));
+  }
+  ctx.stroke();
+
+  // Data points
+  ctx.fillStyle = lineColor;
+  for (let i = 0; i < n; i++) {
+    ctx.beginPath();
+    ctx.arc(xOf(i), yOf(delays[i]), 2.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // X-axis labels
+  ctx.fillStyle = '#5a5f72';
+  ctx.font = '7.5px Space Mono, monospace';
+  ctx.textAlign = 'center';
+  const maxLabels = Math.min(n, 8);
+  const step = Math.max(1, Math.floor(n / maxLabels));
+  for (let i = 0; i < n; i += step) {
+    ctx.save();
+    ctx.translate(xOf(i), padT + chartH + 10);
+    ctx.rotate(-Math.PI / 5);
+    ctx.fillText(labels[i], 0, 0);
+    ctx.restore();
+  }
+}
+
+// Compute a shared y-max so both graphs render on the same scale (easier visual comparison)
+function getSharedYMax() {
+  return Math.max(...aiDelays, ...algoDelays, 5);
+}
+
+function updateAiChart() {
+  if (!aiChartObj) return;
+  const sharedMax = getSharedYMax();
+  drawSingleChart(aiChartObj, aiLabels, aiDelays, '#4285f4', 'rgba(66,133,244,0.10)', { yMax: sharedMax, emptyText: 'AI run pending...' });
+  // stats
+  const pts = aiDelays.length;
+  const avg = pts ? (aiDelays.reduce((s, v) => s + v, 0) / pts).toFixed(2) : '–';
+  const max = pts ? Math.max(...aiDelays) : '–';
+  const a = id => document.getElementById(id);
+  if (a('aiPtCount')) a('aiPtCount').textContent = pts;
+  if (a('aiAvgDelay')) a('aiAvgDelay').textContent = avg;
+  if (a('aiMaxDelay')) a('aiMaxDelay').textContent = max;
+}
+
+function updateAlgoChart() {
+  if (!algoChartObj) return;
+  const sharedMax = getSharedYMax();
+  drawSingleChart(algoChartObj, algoLabels, algoDelays, '#ffaa00', 'rgba(255,170,0,0.10)', { yMax: sharedMax, emptyText: 'Algorithm run pending...' });
+  const pts = algoDelays.length;
+  const avg = pts ? (algoDelays.reduce((s, v) => s + v, 0) / pts).toFixed(2) : '–';
+  const max = pts ? Math.max(...algoDelays) : '–';
+  const a = id => document.getElementById(id);
+  if (a('algoPtCount')) a('algoPtCount').textContent = pts;
+  if (a('algoAvgDelay')) a('algoAvgDelay').textContent = avg;
+  if (a('algoMaxDelay')) a('algoMaxDelay').textContent = max;
+}
+
+function updateBothCharts() { updateAiChart(); updateAlgoChart(); }
+
+// Helper used by simulation tick to push a delay point to the active run's graph.
+function pushGraphPoint(label, delay) {
+  if (currentMode === 'gemini') {
+    aiLabels.push(label);
+    aiDelays.push(delay);
+    updateAiChart();
+    if (window.fbSaveGraphPoint) window.fbSaveGraphPoint('ai', label, delay);
+  } else {
+    algoLabels.push(label);
+    algoDelays.push(delay);
+    updateAlgoChart();
+    if (window.fbSaveGraphPoint) window.fbSaveGraphPoint('algo', label, delay);
+  }
+}
+
+// Status pill helpers
+function setRunStatus(which, status /* 'pending' | 'running' | 'done' */) {
+  const boxId = which === 'ai' ? 'aiGraphBox' : 'algoGraphBox';
+  const pillId = which === 'ai' ? 'aiStatusPill' : 'algoStatusPill';
+  const box = document.getElementById(boxId);
+  const pill = document.getElementById(pillId);
+  if (!box || !pill) return;
+  box.classList.remove('is-pending', 'is-running', 'is-done');
+  pill.classList.remove('pending', 'running', 'done');
+  if (status === 'running') {
+    box.classList.add('is-running');
+    pill.classList.add('running');
+    pill.textContent = 'RUNNING';
+  } else if (status === 'done') {
+    box.classList.add('is-done');
+    pill.classList.add('done');
+    pill.textContent = 'COMPLETE';
+  } else {
+    box.classList.add('is-pending');
+    pill.classList.add('pending');
+    pill.textContent = 'PENDING';
+  }
+}
+
+function showRunBanner(stepNum, text) {
+  const b = document.getElementById('runBanner');
+  if (!b) return;
+  b.classList.add('visible');
+  document.getElementById('runBannerStep').textContent = stepNum;
+  document.getElementById('runBannerText').textContent = text;
+}
+function hideRunBanner() {
+  const b = document.getElementById('runBanner');
+  if (b) b.classList.remove('visible');
+}
+
+// ─── LOG ──────────────────────────────────────────────────────────────────────
+function log(time, msg, type='info', rail=null) {
+  const container = document.getElementById('logContainer');
+  const line = document.createElement('div');
+  line.className = 'log-line';
+  const railClass = rail ? ` r${rail}` : '';
+  line.innerHTML = `
+    <div class="log-time">${String(time).padStart(3,'0')}</div>
+    <div class="log-msg ${type}${railClass}">${msg}</div>
+  `;
+  container.appendChild(line);
+  container.scrollTop = container.scrollHeight;
+
+  // Save log to Firebase
+  if (window.fbLog) {
+    window.fbLog(time, msg, type, rail);
+  }
+}
+
+// ─── STATUS TABLE ─────────────────────────────────────────────────────────────
+function renderStatus(simTrains, routeLen) {
+  const body = document.getElementById('statusBody');
+  if (simTrains.length === 0) {
+    body.innerHTML = '<tr><td colspan="7" class="empty-state">No trains</td></tr>';
+    return;
+  }
+  body.innerHTML = simTrains.map(t => {
+    const section = t.currentSection >= 0 && t.currentSection < route.length
+      ? `${route[t.currentSection].from}→${route[t.currentSection].to}` : '–';
+    let statusClass, statusLabel;
+    if (t.completed)               { statusClass='pill-done';    statusLabel='ARRIVED'; }
+    else if (t.remainingTime > 0)  { statusClass='pill-moving';  statusLabel='MOVING';  }
+    else if (t.currentSection < 0) { statusClass='pill-pending'; statusLabel='PENDING'; }
+    else                           { statusClass='pill-waiting'; statusLabel='WAITING'; }
+    return `
+      <tr>
+        <td>${t.name}</td><td>${t.type}</td>
+        <td class="rail-cell-${t.rail}">R${t.rail ?? '?'}</td>
+        <td style="font-size:0.62rem;">${section}</td>
+        <td>${t.remainingTime > 0 ? t.remainingTime + ' min' : '–'}</td>
+        <td><span class="status-pill ${statusClass}">${statusLabel}</span></td>
+        <td style="color:${t.totalDelay > 0 ? 'var(--warn)' : 'var(--success)'};">${t.totalDelay || 0}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+// ─── SIMULATION (DUAL RUN: AI first, then Algorithm) ─────────────────────────
+// Top-level wrapper: kicks off the AI phase, then the Algorithm phase, with the
+// AI graph preserved while the Algorithm graph fills in alongside it.
+async function runSimulation() {
+  route = getRoute();
+  if (route.length === 0) { alert('Please add at least one route segment.'); return; }
+  if (trains.length === 0) { alert('Please add at least one train.'); return; }
+
+  document.getElementById('runBtn').disabled = true;
+  document.getElementById('runningIndicator').style.display = 'flex';
+  document.getElementById('firebaseIndicator').style.display = 'inline-flex';
+  document.getElementById('reportPanel').style.display = 'none';
+  document.getElementById('logContainer').innerHTML = '';
+  document.getElementById('geminiCommBox').innerHTML = '';
+  document.getElementById('geminiInstrBox').innerHTML = '';
+  document.getElementById('fbLogBox').innerHTML = '';
+
+  // Reset BOTH graphs and supporting state up front so we start the comparison fresh.
+  aiLabels = []; aiDelays = [];
+  algoLabels = []; algoDelays = [];
+  congestionCount = 0;
+  geminiTrainingData = [];
+  document.getElementById('statCongestion').textContent = '0';
+  setRunStatus('ai', 'pending');
+  setRunStatus('algo', 'pending');
+  updateBothCharts();
+
+  // Start a single Firebase session for the whole comparison run.
+  if (window.fbStartSession) {
+    window.fbStartSession('compare', trains.length, route.length);
+    document.getElementById('fbSessionId').textContent = window._simSessionKey || 'saving...';
+    fbLogUI(`Comparison session started`);
+  }
+
+  // ─── PHASE 1: AI ───────────────────────────────────────────────────────────
+  showRunBanner('1/2', '✦ Running AI (Groq) simulation...');
+  setRunStatus('ai', 'running');
+  document.getElementById('geminiIndicator').style.display = 'inline-flex';
+  log(0, `// ═════════════ PHASE 1/2: AI (GROQ) RUN ═════════════`, 'gemini-msg');
+
+  const aiSummary = await runSinglePhase('gemini');
+
+  setRunStatus('ai', 'done');
+  document.getElementById('geminiIndicator').style.display = 'none';
+  log(aiSummary.endTime, `// ✦ AI run done — avg delay ${aiSummary.avgDelay.toFixed(2)}m`, 'gemini-msg');
+
+  // Brief pause between phases so the user can see the AI graph settle.
+  await sleep(700);
+
+  // ─── PHASE 2: ALGORITHM ────────────────────────────────────────────────────
+  showRunBanner('2/2', '⚙ Running Algorithm simulation...');
+  setRunStatus('algo', 'running');
+  log(0, `// ═════════════ PHASE 2/2: ALGORITHM RUN ═════════════`, 'system');
+
+  // Reset only the algo-side counters/state — KEEP aiLabels/aiDelays intact.
+  congestionCount = 0;
+  document.getElementById('statCongestion').textContent = '0';
+
+  const algoSummary = await runSinglePhase('algo');
+
+  setRunStatus('algo', 'done');
+  log(algoSummary.endTime, `// ⚙ Algorithm run done — avg delay ${algoSummary.avgDelay.toFixed(2)}m`, 'system');
+
+  hideRunBanner();
+  document.getElementById('runBtn').disabled = false;
+  document.getElementById('runningIndicator').style.display = 'none';
+  document.getElementById('firebaseIndicator').style.display = 'none';
+
+  // Final summary log
+  log(algoSummary.endTime,
+    `// ▣ COMPARISON: AI avg=${aiSummary.avgDelay.toFixed(2)}m | Algo avg=${algoSummary.avgDelay.toFixed(2)}m | Δ=${(algoSummary.avgDelay - aiSummary.avgDelay).toFixed(2)}m`,
+    'system'
+  );
+
+  // Save final summary to Firebase
+  if (window.fbFinishSession) {
+    window.fbFinishSession({
+      mode: 'compare',
+      totalTrains: trains.length,
+      ai: { avgDelay: +aiSummary.avgDelay.toFixed(2), maxDelay: aiSummary.maxDelay, points: aiDelays.length },
+      algo: { avgDelay: +algoSummary.avgDelay.toFixed(2), maxDelay: algoSummary.maxDelay, points: algoDelays.length },
+      improvement: +(algoSummary.avgDelay - aiSummary.avgDelay).toFixed(2),
+      congestionEvents: congestionCount
+    });
+    fbLogUI(`Comparison summary saved to Firebase ✓`);
+  }
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// Runs ONE simulation phase (either 'gemini' or 'algo') and resolves when done.
+// All graph points written during this phase go into the matching aiLabels/aiDelays
+// or algoLabels/algoDelays arrays via pushGraphPoint().
+function runSinglePhase(mode) {
+  return new Promise(async (resolve) => {
+    currentMode = mode;
+    window._railSwitchDoneThisSim = false;
+    _lastBatchResults = new Map();
+    _lastBatchTime = -1;
+
+    const maxTime = parseInt(document.getElementById('maxSimTime').value) || 300;
+    const geminiInterval = parseInt(document.getElementById('geminiInterval').value) || 10;
+    const priority = { LOCAL: 2, EXPRESS: 3, GOODS: 1 };
+
+    const simTrains = trains.map(t => ({
+      ...t, currentSection: -1, remainingTime: 0,
+      completed: false, arrivalTime: null, totalDelay: 0, scheduledArrival: null,
+      rail: null
+    }));
+
+    log(0, `// Assigning rails via ${mode === 'gemini' ? 'Groq AI' : 'Algorithm'}...`, 'system');
+    if (mode === 'gemini') {
+      await geminiAssignRails(simTrains);
+    } else {
+      autoAssignRailsAlgo(simTrains);
+    }
+
+    simTrains.forEach(st => {
+      const orig = trains.find(t => t.id === st.id);
+      if (orig) orig.rail = st.rail;
+    });
+    renderTrainsList();
+
+    let time = 0;
+    const blockOccupancy = [
+      new Array(route.length).fill(null),
+      new Array(route.length).fill(null),
+    ];
+
+    simTrains.forEach(t => {
+      let total = 0;
+      route.forEach(s => {
+        const eff = Math.min(t.maxSpeed, s.maxSpeed);
+        total += Math.round((s.distance / eff) * 60);
+      });
+      t.scheduledArrival = t.departureTime + total;
+    });
+
+    log(0, `// [${mode.toUpperCase()}] Simulation started — ${simTrains.length} trains, ${route.length} segments, 2 rails`, 'system');
+    const r1Count = simTrains.filter(t => t.rail === 1).length;
+    const r2Count = simTrains.filter(t => t.rail === 2).length;
+    log(0, `// Rail 1: ${r1Count} trains  |  Rail 2: ${r2Count} trains`, 'system');
+
+    simInterval = setInterval(async () => {
+      if (simTrains.every(t => t.completed) || time >= maxTime) {
+        clearInterval(simInterval);
+        finishReport(simTrains);
+        log(time, `// [${mode.toUpperCase()}] Simulation phase complete`, 'system');
+
+        const arr = mode === 'gemini' ? aiDelays : algoDelays;
+        const avgDelay = arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+        const maxDelay = arr.length ? Math.max(...arr) : 0;
+        resolve({ endTime: time, avgDelay, maxDelay });
+        return;
+      }
+
+      const pct = Math.round((time / maxTime) * 100);
+      document.getElementById('progressBar').style.width = pct + '%';
+      document.getElementById('progressText').textContent = `T=${time} / ${maxTime}`;
+      document.getElementById('statTime').textContent = time;
+
+      const active1 = simTrains.filter(t => t.rail === 1 && !t.completed && time >= t.departureTime && t.currentSection >= 0).length;
+      const active2 = simTrains.filter(t => t.rail === 2 && !t.completed && time >= t.departureTime && t.currentSection >= 0).length;
+      document.getElementById('statActive1').textContent = active1;
+      document.getElementById('statActive2').textContent = active2;
+
+      simTrains.sort((a, b) => (priority[b.type] || 0) - (priority[a.type] || 0));
+
+      // ── Collect trains needing decisions this tick (only for Gemini mode batch) ──
+      const activeForGemini = [];
+      for (const train of simTrains) {
+        if (train.completed) continue;
+        if (time < train.departureTime) continue;
+        if (train.remainingTime > 0) continue;
+        const next = train.currentSection + 1;
+        if (next >= route.length) continue;
+        const railIdx = train.rail - 1;
+        if (blockOccupancy[railIdx][next] !== null) continue;
+
+        const seg = route[next];
+        const currDensity = blockOccupancy[railIdx].filter(b => b !== null).length;
+        if (mode === 'gemini') {
+          activeForGemini.push({ train, seg, currDensity, next, railIdx });
+        }
+      }
+
+      // ── Batched Gemini call (only every geminiInterval ticks; cached otherwise) ──
+      let batchResults = new Map();
+      if (mode === 'gemini' && activeForGemini.length > 0) {
+        if (time % geminiInterval === 0) {
+          batchResults = await geminiBatchDecideForTrains(activeForGemini, time);
+          _lastBatchResults = batchResults;
+          _lastBatchTime = time;
+        } else if (_lastBatchResults.size > 0) {
+          batchResults = _lastBatchResults;
+        } else {
+          activeForGemini.forEach(({ train, seg, currDensity }) => {
+            const pv = { LOCAL: 2, EXPRESS: 3, GOODS: 1 }[train.type] || 1;
+            const algoDelay = predictDelay(seg.distance, train.maxSpeed, currDensity, pv);
+            batchResults.set(train.name, { delay: algoDelay, instruction: 'Proceed normally', congestion: false, algoDelay });
+          });
+        }
+
+        // Push avg AI delay for this batch tick into the AI graph
+        const avgAi = [...batchResults.values()].reduce((s, r) => s + r.delay, 0) / batchResults.size;
+        pushGraphPoint(`T${time}`, Math.round(avgAi));
+        if (aiLabels.length % 5 === 0 && aiLabels.length > 0) fbLogUI(`AI graph batch saved (${aiLabels.length} pts)`);
+      }
+
+      // ── Mid-sim rail switch (algorithmic, no API call) — only in AI mode ──
+      if (mode === 'gemini' && time > 0 && time % (geminiInterval * 3) === 0 && !window._railSwitchDoneThisSim) {
+        const switchCandidate = activeForGemini[0];
+        if (switchCandidate) {
+          const { train, currDensity } = switchCandidate;
+          const otherRailIdx = train.rail === 1 ? 1 : 0;
+          const otherRailDensity = blockOccupancy[otherRailIdx].filter(b => b !== null).length;
+          if (currDensity - otherRailDensity >= 2) {
+            window._railSwitchDoneThisSim = true;
+            const shouldSwitch = currDensity >= 3 && otherRailDensity < currDensity - 1;
+            if (shouldSwitch) {
+              const oldRail = train.rail;
+              const newRail = oldRail === 1 ? 2 : 1;
+              train.rail = newRail;
+              log(time, `✦ [AI] Rail switch: ${train.name} R${oldRail}→R${newRail}: load balance (density ${currDensity}→${otherRailDensity})`, 'gemini-msg');
+              if (window.fbSaveRailAssignment) {
+                window.fbSaveRailAssignment(train.name + '_switch_T' + time, newRail, `Mid-sim switch: load balance`);
+                fbLogUI(`Rail switch saved: ${train.name} → R${newRail}`);
+              }
+            }
+          }
+        }
+      }
+
+      // ── Per-train movement / delay computation ──
+      for (const train of simTrains) {
+        if (train.completed) continue;
+        if (time < train.departureTime) continue;
+
+        const railIdx = train.rail - 1;
+
+        if (train.remainingTime > 0) {
+          train.remainingTime--;
+          if (train.remainingTime === 0) {
+            if (train.currentSection >= 0) blockOccupancy[railIdx][train.currentSection] = null;
+            train.currentSection++;
+            if (train.currentSection >= route.length) {
+              train.completed = true;
+              train.arrivalTime = time;
+              train.totalDelay = Math.max(0, time - train.scheduledArrival);
+              log(time, `✓ ${train.name} [R${train.rail}] arrived (delay: ${train.totalDelay} min)`, 'arrive', train.rail);
+            }
+          }
+          continue;
+        }
+
+        const next = train.currentSection + 1;
+        if (next < route.length) {
+          if (blockOccupancy[railIdx][next] === null) {
+            blockOccupancy[railIdx][next] = train.name;
+            train.currentSection = next;
+            const seg = route[next];
+            const effSpeed = Math.min(train.maxSpeed, seg.maxSpeed);
+            const travelTime = Math.round((seg.distance / effSpeed) * 60);
+            const currDensity = blockOccupancy[railIdx].filter(b => b !== null).length;
+            const pv = priority[train.type] || 1;
+
+            let mlDelay = 0;
+            let congDelay = 0;
+            let instruction = '';
+
+            if (mode === 'gemini' && batchResults.size > 0) {
+              const gemResult = batchResults.get(train.name) || { delay: predictDelay(seg.distance, train.maxSpeed, currDensity, pv), congestion: false, instruction: 'Proceed normally' };
+              mlDelay = gemResult.delay;
+              instruction = `[✦Groq]`;
+              if (gemResult.congestion) {
+                congDelay = 2;
+                congestionCount++;
+                document.getElementById('statCongestion').textContent = congestionCount;
+                log(time, `⚠ [Groq] Congestion flagged on ${seg.from}→${seg.to} (+${congDelay}m)`, 'congestion', train.rail);
+              }
+              addInstrEntry(time, train.name, gemResult.instruction || 'Proceed normally', mlDelay);
+              geminiTrainingData.push({ seg: `${seg.from}→${seg.to}`, delay: mlDelay, algoDelay: gemResult.algoDelay || mlDelay, trainType: train.type });
+            } else {
+              // Algorithm phase: compute delay locally
+              mlDelay = predictDelay(seg.distance, train.maxSpeed, currDensity, pv);
+              const cong = predictCongestion(seg.distance, train.maxSpeed, currDensity, pv);
+              if (cong) {
+                congDelay = 3 + currDensity;
+                congestionCount++;
+                document.getElementById('statCongestion').textContent = congestionCount;
+                log(time, `⚠ [R${train.rail}] Congestion on ${seg.from}→${seg.to} (+${congDelay} min)`, 'congestion', train.rail);
+              }
+              instruction = `[Algo]`;
+
+              // For ALGO mode, push every per-train decision as a graph point
+              if (mode === 'algo') {
+                pushGraphPoint(`T${time}`, mlDelay + congDelay);
+                if (algoLabels.length % 5 === 0 && algoLabels.length > 0) fbLogUI(`Algo graph batch saved (${algoLabels.length} pts)`);
+              }
+            }
+
+            const total = Math.max(1, travelTime + mlDelay + congDelay);
+            train.remainingTime = total;
+            train.totalDelay += mlDelay + congDelay;
+            log(time,
+              `${train.name} [R${train.rail}] ${instruction}: ${seg.from}→${seg.to} [base:${travelTime}m + delay:${mlDelay + congDelay}m = ${total}m]`,
+              mlDelay + congDelay > 0 ? 'delay' : 'move',
+              train.rail
+            );
+          }
+        }
+      }
+
+      renderStatus(simTrains, route.length);
+      renderTrainDots(simTrains, route.length);
+      time++;
+    }, simSpeed);
+  });
+}
+
+// ─── REPORT ───────────────────────────────────────────────────────────────────
+function finishReport(simTrains) {
+  const panel = document.getElementById('reportPanel');
+  const grid  = document.getElementById('reportGrid');
+  panel.style.display = 'block';
+  grid.innerHTML = simTrains.map(t => {
+    const delay = t.totalDelay || 0;
+    const cls = delay === 0 ? 'on-time' : delay < 10 ? 'delayed' : 'severe';
+    return `
+      <div class="report-card ${cls}">
+        <div class="train-name" style="font-weight:700;font-size:0.85rem;letter-spacing:0.02em;margin-bottom:6px;">
+          ${t.name}
+          <span class="train-type-badge ${t.type}" style="font-size:0.6rem;padding:1px 6px;margin-left:4px;">${t.type}</span>
+          <span class="rail-badge r${t.rail}" style="font-size:0.6rem;padding:1px 6px;margin-left:2px;">R${t.rail}</span>
+        </div>
+        <div class="report-row"><span>Scheduled</span><span>${t.scheduledArrival ?? '–'} min</span></div>
+        <div class="report-row"><span>Actual</span><span>${t.arrivalTime ?? 'DNF'} min</span></div>
+        <div class="report-delay-big">${delay > 0 ? '+' + delay : '✓'}<span style="font-size:0.7rem;font-weight:400;">${delay > 0 ? 'min delay' : 'on time'}</span></div>
+      </div>
+    `;
+  }).join('');
+  panel.scrollIntoView({ behavior: 'smooth' });
+}
+
+// ─── RESET ────────────────────────────────────────────────────────────────────
+function resetSimulation() {
+  clearInterval(simInterval);
+  document.getElementById('runBtn').disabled = false;
+  document.getElementById('runningIndicator').style.display = 'none';
+  document.getElementById('geminiIndicator').style.display = 'none';
+  document.getElementById('firebaseIndicator').style.display = 'none';
+  document.getElementById('progressBar').style.width = '0%';
+  document.getElementById('progressText').textContent = 'T=0 / 300';
+  document.getElementById('statTime').textContent = '0';
+  document.getElementById('statActive1').textContent = '0';
+  document.getElementById('statActive2').textContent = '0';
+  document.getElementById('statCongestion').textContent = '0';
+  document.getElementById('logContainer').innerHTML =
+    '<div class="log-line"><div class="log-msg system">// Configure route and trains, then press Run</div></div>';
+  document.getElementById('statusBody').innerHTML =
+    '<tr><td colspan="7" class="empty-state">Run simulation to see live status</td></tr>';
+  document.getElementById('reportPanel').style.display = 'none';
+  document.getElementById('trainDots1').innerHTML = '';
+  document.getElementById('trainDots2').innerHTML = '';
+  document.getElementById('geminiCommBox').innerHTML = '<div style="color:var(--muted);font-size:0.68rem;font-style:italic;">// Groq AI communication will appear here during AI-mode simulation...</div>';
+  document.getElementById('geminiInstrBox').innerHTML = '<div style="color:var(--muted);font-size:0.68rem;font-style:italic;">// Train instructions issued by Groq AI will appear here...</div>';
+  document.getElementById('geminiThinking').classList.remove('visible');
+  document.getElementById('fbSessionId').textContent = '–';
+  document.getElementById('fbLogBox').innerHTML = '<div style="color:var(--muted);font-style:italic;">// Firebase save events will appear here...</div>';
+  hideRunBanner();
+  congestionCount = 0;
+  geminiTrainingData = [];
+  geminiCallCount = 0;
+  document.getElementById('geminiCallCount').textContent = '0';
+  _lastBatchResults = new Map();
+  _lastBatchTime = -1;
+  window._railSwitchDoneThisSim = false;
+  // Clear both graphs
+  aiLabels = []; aiDelays = [];
+  algoLabels = []; algoDelays = [];
+  setRunStatus('ai', 'pending');
+  setRunStatus('algo', 'pending');
+  updateBothCharts();
+  // Reset rail assignments on trains
+  trains.forEach(t => t.rail = null);
+  renderTrainsList();
+}
+
+// ─── RESIZE CHARTS ────────────────────────────────────────────────────────────
+window.addEventListener('resize', () => {
+  if (aiChartObj) updateAiChart();
+  if (algoChartObj) updateAlgoChart();
+});
+
+// ─── PAST SESSIONS (Firebase loader & accordion UI) ───────────────────────────
+let _pastSessionsCache = [];     // raw list from Firebase
+let _pastSessionsFilter = 'all'; // current tab filter
+let _pastExpandedId = null;      // currently expanded session id
+
+async function loadPastSessions() {
+  const list = document.getElementById('pastList');
+  list.innerHTML = '<div class="past-empty">⌛ Loading past sessions from Firebase...</div>';
+  if (!window.fbFetchPastSessions) {
+    list.innerHTML = '<div class="past-empty">⚠ Firebase not initialized</div>';
+    return;
+  }
+  const sessions = await window.fbFetchPastSessions(50);
+  _pastSessionsCache = sessions;
+  renderPastList();
+}
+
+function filterPastSessions(filter) {
+  _pastSessionsFilter = filter;
+  // Update active tab
+  ['All', 'Compare', 'Ai', 'Algo'].forEach(t => {
+    const btn = document.getElementById('pastTab' + t);
+    if (btn) btn.classList.remove('active');
+  });
+  const map = { all: 'All', compare: 'Compare', gemini: 'Ai', algo: 'Algo' };
+  const activeBtn = document.getElementById('pastTab' + (map[filter] || 'All'));
+  if (activeBtn) activeBtn.classList.add('active');
+  renderPastList();
+}
+
+function renderPastList() {
+  const list = document.getElementById('pastList');
+  if (!list) return;
+
+  let filtered = _pastSessionsCache;
+  if (_pastSessionsFilter !== 'all') {
+    filtered = _pastSessionsCache.filter(s => (s.mode || '').toLowerCase() === _pastSessionsFilter);
+  }
+
+  if (filtered.length === 0) {
+    list.innerHTML = '<div class="past-empty">// No sessions match this filter</div>';
+    return;
+  }
+
+  list.innerHTML = filtered.map(s => {
+    const ts = s.startedAt || 0;
+    const d = new Date(ts);
+    const dateStr = isNaN(d) || ts === 0 ? '–' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: '2-digit' });
+    const timeStr = isNaN(d) || ts === 0 ? '–' : d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    const mode = (s.mode || '?').toLowerCase();
+    const modeClass = mode === 'compare' ? 'compare' : mode === 'gemini' ? 'gemini' : mode === 'algo' ? 'algo' : '';
+    const modeLabel = mode.toUpperCase();
+    const expanded = _pastExpandedId === s.id ? 'expanded' : '';
+    return `
+      <div class="past-item ${expanded}" data-id="${s.id}">
+        <div class="past-item-head" onclick="togglePastExpand('${s.id}')">
+          <span class="past-caret">▶</span>
+          <div>
+            <span class="past-date">${dateStr}</span>
+            <span class="past-time">${timeStr}</span>
+          </div>
+          <span class="past-meta-mini">${s.trainCount ?? '?'} trains · ${s.segCount ?? '?'} segs</span>
+          <span class="past-mode-pill ${modeClass}">${modeLabel}</span>
+        </div>
+        <div class="past-item-body" id="pastBody_${s.id}">
+          <div class="past-empty" style="padding:12px;">⌛ Click to load details...</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  // If something was expanded, re-fetch its details
+  if (_pastExpandedId) {
+    const stillThere = filtered.find(s => s.id === _pastExpandedId);
+    if (stillThere) loadPastSessionDetails(_pastExpandedId);
+  }
+}
+
+async function togglePastExpand(id) {
+  if (_pastExpandedId === id) {
+    _pastExpandedId = null;
+  } else {
+    _pastExpandedId = id;
+  }
+  renderPastList();
+  if (_pastExpandedId === id) {
+    await loadPastSessionDetails(id);
+  }
+}
+
+async function loadPastSessionDetails(id) {
+  const body = document.getElementById(`pastBody_${id}`);
+  if (!body) return;
+  body.innerHTML = '<div class="past-empty" style="padding:12px;">⌛ Loading session data...</div>';
+
+  const data = await window.fbFetchSession(id);
+  if (!data) {
+    body.innerHTML = '<div class="past-empty" style="padding:12px;">⚠ Failed to load session data</div>';
+    return;
+  }
+
+  // ── Build summary cells ──
+  const summary = data.summary || {};
+  const summaryCells = [];
+  summaryCells.push(`<div class="past-summary-cell"><div class="lbl">Mode</div><div class="val">${(data.mode || '?').toUpperCase()}</div></div>`);
+  summaryCells.push(`<div class="past-summary-cell"><div class="lbl">Trains</div><div class="val">${data.trainCount ?? '?'}</div></div>`);
+  summaryCells.push(`<div class="past-summary-cell"><div class="lbl">Segments</div><div class="val">${data.segCount ?? '?'}</div></div>`);
+  if (summary.ai) {
+    summaryCells.push(`<div class="past-summary-cell"><div class="lbl">AI Avg Delay</div><div class="val" style="color:var(--gemini);">${summary.ai.avgDelay} m</div></div>`);
+  }
+  if (summary.algo) {
+    summaryCells.push(`<div class="past-summary-cell"><div class="lbl">Algo Avg Delay</div><div class="val" style="color:var(--warn);">${summary.algo.avgDelay} m</div></div>`);
+  }
+  if (summary.improvement !== undefined) {
+    const v = summary.improvement;
+    const col = v >= 0 ? 'var(--success)' : 'var(--danger)';
+    summaryCells.push(`<div class="past-summary-cell"><div class="lbl">Improvement</div><div class="val" style="color:${col};">${v >= 0 ? '+' : ''}${v} m</div></div>`);
+  }
+  if (summary.congestionEvents !== undefined) {
+    summaryCells.push(`<div class="past-summary-cell"><div class="lbl">Congestion</div><div class="val">${summary.congestionEvents}</div></div>`);
+  }
+
+  // ── Extract graph data — handle both legacy and new shapes ──
+  const aiPts = [];
+  const algoPts = [];
+  if (data.graphData) {
+    // New shape: graphData/ai/<key> = { label, delay, ... }, graphData/algo/<key> = { ... }
+    if (data.graphData.ai) {
+      Object.values(data.graphData.ai).forEach(p => aiPts.push({ label: p.label || '?', delay: +p.delay || 0, ts: p.ts || 0 }));
+    }
+    if (data.graphData.algo) {
+      Object.values(data.graphData.algo).forEach(p => algoPts.push({ label: p.label || '?', delay: +p.delay || 0, ts: p.ts || 0 }));
+    }
+    // Legacy shape: graphData/<key> = { label, algoDelay, aiDelay }
+    Object.entries(data.graphData).forEach(([k, p]) => {
+      if (k === 'ai' || k === 'algo') return;
+      if (p && typeof p === 'object' && (p.algoDelay !== undefined || p.aiDelay !== undefined)) {
+        if (p.aiDelay !== undefined) aiPts.push({ label: p.label || '?', delay: +p.aiDelay || 0, ts: p.ts || 0 });
+        if (p.algoDelay !== undefined) algoPts.push({ label: p.label || '?', delay: +p.algoDelay || 0, ts: p.ts || 0 });
+      }
+    });
+  }
+  aiPts.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  algoPts.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+
+  // ── Build logs HTML ──
+  const logs = data.logs ? Object.values(data.logs) : [];
+  // sort by time then ts
+  logs.sort((a, b) => (a.time || 0) - (b.time || 0));
+  const logsHtml = logs.length === 0
+    ? '<div class="past-empty" style="padding:12px;">No logs</div>'
+    : logs.map(l => `
+        <div class="past-log-line">
+          <div class="t">T${String(l.time ?? 0).padStart(3, '0')}</div>
+          <div class="m">${escapeHtml(l.msg || '')}</div>
+        </div>
+      `).join('');
+
+  // ── Render body ──
+  body.innerHTML = `
+    <div class="past-section-title">Summary</div>
+    <div class="past-summary-grid">${summaryCells.join('')}</div>
+
+    <div class="past-section-title">Delay Graphs</div>
+    <div class="past-graphs-grid">
+      <div class="past-graph-cell ai">
+        <div class="pg-title">✦ AI Run (${aiPts.length} pts)</div>
+        <canvas id="pgAi_${id}"></canvas>
+      </div>
+      <div class="past-graph-cell algo">
+        <div class="pg-title">⚙ Algorithm Run (${algoPts.length} pts)</div>
+        <canvas id="pgAlgo_${id}"></canvas>
+      </div>
+    </div>
+
+    <div class="past-section-title">Logs (${logs.length})</div>
+    <div class="past-log-box">${logsHtml}</div>
+  `;
+
+  // Draw the two past-graphs into their canvases
+  setTimeout(() => {
+    const aiCanvas = document.getElementById(`pgAi_${id}`);
+    const algoCanvas = document.getElementById(`pgAlgo_${id}`);
+    const sharedMax = Math.max(...aiPts.map(p => p.delay), ...algoPts.map(p => p.delay), 5);
+    if (aiCanvas) {
+      drawSingleChart(
+        { ctx: aiCanvas.getContext('2d'), canvas: aiCanvas },
+        aiPts.map(p => p.label),
+        aiPts.map(p => p.delay),
+        '#4285f4',
+        'rgba(66,133,244,0.10)',
+        { yMax: sharedMax, emptyText: 'No AI data' }
+      );
+    }
+    if (algoCanvas) {
+      drawSingleChart(
+        { ctx: algoCanvas.getContext('2d'), canvas: algoCanvas },
+        algoPts.map(p => p.label),
+        algoPts.map(p => p.delay),
+        '#ffaa00',
+        'rgba(255,170,0,0.10)',
+        { yMax: sharedMax, emptyText: 'No Algorithm data' }
+      );
+    }
+  }, 30);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// ─── BOOT ─────────────────────────────────────────────────────────────────────
+init();
+</script>
+</body>
+</html>
